@@ -1,0 +1,22 @@
+# 二进制样本与大文件不入库
+*.apk
+*.aab
+*.so
+海马爸比.apk:Zone.Identifier
+
+# 反编译/分析产物（在 /tmp，若复制进来也不入库）
+jadxout/
+apktool/
+hmbb_analysis/
+
+# Node
+node_modules/
+dist/
+*.log
+.env
+.env.*
+
+# IDE/系统
+.idea/
+.vscode/
+.DS_Store
