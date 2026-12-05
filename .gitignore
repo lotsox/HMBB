@@ -12,9 +12,15 @@ hmbb_analysis/
 # Node
 node_modules/
 dist/
+package-lock.json
 *.log
 .env
 .env.*
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
 
 # IDE/系统
 .idea/
