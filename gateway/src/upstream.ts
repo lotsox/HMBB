@@ -83,6 +83,15 @@ export interface UpstreamClientOptions {
   uniqueDevice?: string;
 }
 
+/**
+ * One consistent device-list answer: the browser-safe whitelist plus the server-only control
+ * keys (`deviceId -> deviceSecrect`). The key map must stay inside the gateway process.
+ */
+export interface DeviceListSnapshot {
+  devices: DeviceItem[];
+  deviceSecrets: ReadonlyMap<string, string>;
+}
+
 function asObject(value: unknown): JsonObject | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as JsonObject) : null;
 }
@@ -151,7 +160,8 @@ function isSharedDevice(raw: JsonObject): boolean {
 /**
  * Mirrors the APK's control gate: owning accounts keep control unconditionally, while a shared
  * camera is controllable unless `permissionControl` is explicitly `"0"`/`0`/`false`.
- * `DataBean.deviceSecrect` is never read here, so it cannot leak through the whitelist.
+ * `DataBean.deviceSecrect` is never read here: only {@link UpstreamClient.getDevicesWithSecrets}
+ * captures it into the server-only snapshot, never into the whitelist.
  */
 function canControlDevice(raw: JsonObject): boolean {
   if (!isSharedDevice(raw)) return true;
@@ -528,8 +538,15 @@ export class UpstreamClient {
     };
   }
 
-  /** `bind/bind/getDeviceByUserId` (mode 2), rebuilt through the strict browser whitelist. */
-  async getDevices(session: Session): Promise<DeviceItem[]> {
+  /**
+   * `bind/bind/getDeviceByUserId` (mode 2) as one consistent snapshot.
+   *
+   * `devices` is rebuilt through the strict browser whitelist; `deviceSecrets` holds each valid
+   * entry's control key (`deviceSecrect`) keyed by `deviceId` for server-side use only. Both come
+   * from the same upstream answer, so a caller can apply them together atomically. The session
+   * is read (token, userId) but never mutated here.
+   */
+  async getDevicesWithSecrets(session: Session): Promise<DeviceListSnapshot> {
     const { response, body } = await this.call(
       DEVICE_LIST_PATH,
       { userId: session.userId },
@@ -545,6 +562,7 @@ export class UpstreamClient {
     }
 
     const devices: DeviceItem[] = [];
+    const deviceSecrets = new Map<string, string>();
     const entries: Array<{ device: DeviceItem; raw: JsonObject }> = [];
     for (const entry of extractDeviceArray(body)) {
       const raw = asObject(entry);
@@ -553,6 +571,9 @@ export class UpstreamClient {
       if (!device) continue;
       devices.push(device);
       entries.push({ device, raw });
+      // The control key travels only in this server-side map, never on the whitelisted item.
+      const secret = pickString(raw, "deviceSecrect", "device_secrect", "deviceSecret", "device_secret");
+      if (secret.length > 0) deviceSecrets.set(device.deviceId, secret);
     }
 
     // Some responses omit `online`; ask the Tencent status endpoint for those devices only.
@@ -572,7 +593,12 @@ export class UpstreamClient {
       }),
     );
 
-    return devices;
+    return { devices, deviceSecrets };
+  }
+
+  /** Whitelisted device list; see {@link getDevicesWithSecrets} for the secret-bearing snapshot. */
+  async getDevices(session: Session): Promise<DeviceItem[]> {
+    return (await this.getDevicesWithSecrets(session)).devices;
   }
 
   /** `bind/bind/getScP2pInfo` (mode 2) -> the short-lived XP2P ticket. */

@@ -14,6 +14,7 @@ import {
   type QualityLevel,
 } from "./commands.js";
 import {
+  type RelayCommandOutcome,
   RelayError,
   fetchRelayLive,
   sendRelayCommand,
@@ -150,6 +151,26 @@ function deviceOrForbidden(
 }
 
 /**
+ * 401 for a request that resumed after an `await` onto a session destroyed meanwhile (logout,
+ * or an upstream `500713` handled by another request). Its whitelist and grants are gone, so
+ * continuing would authorize against nothing. The cookie is cleared only when it is that sid.
+ */
+function replySessionDestroyed(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  session: Session,
+): FastifyReply {
+  if (request.cookies?.[SID_COOKIE] === session.sid) {
+    reply.clearCookie(SID_COOKIE, { path: "/" });
+  }
+  return reply.code(401).send({
+    ok: false,
+    reason: "session_expired",
+    message: "登录已过期，请重新登录",
+  });
+}
+
+/**
  * Cold-session guard: a browser may open `/api/devices/:id/live` or POST `/command` directly
  * after login (deep link / restored tab) without ever calling `GET /api/devices`. Fetch and cache
  * the whitelist first so `deviceOrForbidden` cannot reject an owned device.
@@ -165,9 +186,9 @@ async function ensureDevicesLoaded(
 ): Promise<boolean> {
   if (session.hasLoadedDevices) return true;
   try {
-    const devices = await upstream.getDevices(session);
-    session.cacheDevices(devices);
-    return true;
+    const refreshSeq = session.beginDeviceRefresh();
+    const snapshot = await upstream.getDevicesWithSecrets(session);
+    session.cacheDevices(snapshot.devices, snapshot.deviceSecrets, refreshSeq);
   } catch (error) {
     if (error instanceof SessionExpiredError) {
       handleSessionExpired(error, session, request, reply, sessions);
@@ -177,6 +198,11 @@ async function ensureDevicesLoaded(
     void reply.code(502).send({ ok: false, reason: "upstream_error", message });
     return false;
   }
+  if (session.isDestroyed) {
+    replySessionDestroyed(request, reply, session);
+    return false;
+  }
+  return true;
 }
 
 export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): void {
@@ -316,9 +342,10 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     if (!session) return reply;
 
     try {
-      const devices = await upstream.getDevices(session);
-      session.cacheDevices(devices);
-      return reply.code(200).send({ ok: true, devices });
+      const refreshSeq = session.beginDeviceRefresh();
+      const snapshot = await upstream.getDevicesWithSecrets(session);
+      // Stale answers (an older refresh finishing late) are discarded inside the session.
+      session.cacheDevices(snapshot.devices, snapshot.deviceSecrets, refreshSeq);
     } catch (error) {
       if (error instanceof SessionExpiredError) {
         return handleSessionExpired(error, session, request, reply, sessions);
@@ -326,6 +353,11 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       const message = error instanceof Error ? error.message : "获取设备列表失败";
       return reply.code(502).send({ ok: false, reason: "upstream_error", message });
     }
+    if (session.isDestroyed) return replySessionDestroyed(request, reply, session);
+
+    // Always the accepted snapshot, so overlapping refreshes can never show an older list. The
+    // browser copies are whitelisted; the control keys stay in the session.
+    return reply.code(200).send({ ok: true, devices: session.listDevices() });
   });
 
   /* ------------------------------------------------------------------ live */
@@ -513,8 +545,13 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
 
     if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
 
-    const device = deviceOrForbidden(session, request.params.id, reply);
-    if (!device) return reply;
+    // Device and control key come from the same device snapshot. The key stays in this process:
+    // it is only ever used to encrypt the payload below and never appears in a response.
+    const owned = session.getDeviceWithSecret(request.params.id);
+    if (!owned) {
+      return reply.code(403).send({ ok: false, reason: "forbidden", message: "无权访问该设备" });
+    }
+    const { device, secret } = owned;
 
     if (!device.canControl) {
       return reply.code(403).send({
@@ -537,6 +574,15 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         message: "无效的控制指令",
       });
     }
+    // Without the camera's own key the payload could not be encrypted for this device; never
+    // fall back to another value (e.g. the deviceId) and never send it to the relay.
+    if (!secret || secret.length === 0) {
+      return reply.code(422).send({
+        ok: false,
+        reason: "missing_fields",
+        message: "缺少设备控制密钥，请刷新设备列表后重试",
+      });
+    }
 
     // Reuse the ticket from a live grant when one is still valid; otherwise fetch a fresh one.
     let xp2pInfo = session.getValidGrant(device.deviceId)?.xp2pInfo;
@@ -550,6 +596,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
         return reply.code(502).send({ ok: false, reason: "upstream_error", message });
       }
+      // Resumed after an await: logout or an upstream `500713` handled by another request may
+      // have destroyed this session in the meantime. Never dispatch to the relay for it.
+      if (session.isDestroyed) return replySessionDestroyed(request, reply, session);
     }
     if (!xp2pInfo) {
       return reply.code(422).send({
@@ -559,36 +608,52 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       });
     }
 
+    // The APK encrypts `sendMsg` with the camera's own key (`EncryptUtils.encrypt(sendMsg,
+    // deviceSecrect)`), so the `cmd=` value is keyed by the device secret, not the deviceId.
     const rawCommand = buildCommandMessage(request.body, session.phone);
-    const cmdPayload = buildXp2pCmdPayload(request.body, session.phone, device.deviceId);
-    try {
-      const relayed = await sendRelayCommand(fetchFn, relayOrigin, {
-        productId: device.productId,
-        p2pDeviceName: device.p2pDeviceName,
-        xp2pInfo,
-        cmdPayload,
-        rawCommand,
-      });
-      if (!relayed) {
+    const cmdPayload = buildXp2pCmdPayload(request.body, session.phone, secret);
+    const outcome = await sendRelayCommand(fetchFn, relayOrigin, {
+      productId: device.productId,
+      p2pDeviceName: device.p2pDeviceName,
+      xp2pInfo,
+      cmdPayload,
+      rawCommand,
+    });
+
+    switch (outcome.status) {
+      case "timeout":
+        return reply.code(504).send({
+          ok: false,
+          reason: "command_timeout",
+          message: "设备响应超时，指令可能仍在执行，请勿重复操作",
+        });
+      case "unavailable":
         return reply.code(503).send({
           ok: false,
           reason: "relay_unavailable",
           message: "本地中继未就绪，指令未送达",
         });
+      case "rejected":
+        return reply.code(502).send({
+          ok: false,
+          reason: "device_rejected",
+          message: "设备拒绝了该控制指令",
+        });
+      case "confirmed":
+        return reply.code(200).send({ ok: true, relayed: true, confirmed: true, message: "设备已确认执行" });
+      case "pending":
+        return reply.code(200).send({
+          ok: true,
+          relayed: true,
+          confirmed: false,
+          message: "指令已转发至本地中继（待设备确认）",
+        });
+      default: {
+        // Exhaustiveness guard: `outcome` is `never` here, so a new outcome variant fails to
+        // compile until it is mapped above.
+        const exhaustive: never = outcome;
+        throw new Error(`unmapped relay command outcome ${String((exhaustive as RelayCommandOutcome).status)}`);
       }
-      return reply.code(200).send({
-        ok: true,
-        relayed: true,
-        confirmed: false,
-        message: "指令已转发至本地中继（待设备确认）",
-      });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      return reply.code(503).send({
-        ok: false,
-        reason: "relay_unavailable",
-        message: `本地中继不可用：${detail}`,
-      });
     }
   });
 }

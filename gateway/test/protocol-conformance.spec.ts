@@ -137,6 +137,7 @@ function defaultDevices(): Record<string, unknown>[] {
       online: 1,
       deviceType: "30",
       productId: "PROD-LIVE",
+      deviceSecrect: "SECRET-DEV-LIVE",
     },
   ];
 }
@@ -165,7 +166,7 @@ function createWorld(): { world: World; fetchFn: typeof fetch } {
         status: 200,
         headers: { "content-type": "video/x-flv" },
       }),
-    relayCommand: () => jsonResponse({ ok: true }),
+    relayCommand: () => jsonResponse({ ok: true, response: "" }),
   };
 
   const fetchFn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {

@@ -569,7 +569,7 @@ async function createRelayMock(): Promise<RelayMock> {
           }
           commandCalls.push({ headers: headerMap(request.headers), body, json: parsed });
           response.writeHead(200, { "Content-Type": "application/json" });
-          response.end(JSON.stringify({ ok: true }));
+          response.end(JSON.stringify({ ok: true, response: '{"LED":"1"}' }));
         })
         .catch(() => {
           if (!response.headersSent) response.writeHead(500);
@@ -1073,17 +1073,17 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
       {
         payload: { type: "ptz", direction: "UP" },
         rawCommand: `UYTKZ,UP,${PHONE}`,
-        expected: buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, PHONE, DEVICE_BABY4),
+        expected: buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, PHONE, DEVICE_SECRET),
       },
       {
         payload: { type: "night_vision", forceIr: true },
         rawCommand: "FORCE_RGB,1",
-        expected: buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE, DEVICE_BABY4),
+        expected: buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE, DEVICE_SECRET),
       },
       {
         payload: { type: "sleep_tracking", enabled: true },
         rawCommand: "SLEEP_TRACKING,1",
-        expected: buildXp2pCmdPayload({ type: "sleep_tracking", enabled: true }, PHONE, DEVICE_BABY4),
+        expected: buildXp2pCmdPayload({ type: "sleep_tracking", enabled: true }, PHONE, DEVICE_SECRET),
       },
     ];
 
@@ -1097,8 +1097,8 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
       expect(await readJson(response)).toEqual({
         ok: true,
         relayed: true,
-        confirmed: false,
-        message: "指令已转发至本地中继（待设备确认）",
+        confirmed: true,
+        message: "设备已确认执行",
       });
     }
 
@@ -1148,8 +1148,8 @@ describe("cold session lazy device loading", () => {
     expect(await readJson(command)).toEqual({
       ok: true,
       relayed: true,
-      confirmed: false,
-      message: "指令已转发至本地中继（待设备确认）",
+      confirmed: true,
+      message: "设备已确认执行",
     });
     // The cached whitelist is reused, not re-fetched.
     expect(h.upstream.calls.filter(call => call.path === DEVICE_LIST_PATH)).toHaveLength(1);
@@ -1159,7 +1159,7 @@ describe("cold session lazy device loading", () => {
       productId: PRODUCT_BABY4,
       deviceName: P2P_NAME_BABY4,
       xp2pInfo: XP2P_TICKET,
-      cmdPayload: buildXp2pCmdPayload({ type: "led", enabled: true }, PHONE, DEVICE_BABY4),
+      cmdPayload: buildXp2pCmdPayload({ type: "led", enabled: true }, PHONE, DEVICE_SECRET),
       rawCommand: "SET_LED,1",
     });
     expect(h.upstream.violations).toEqual([]);

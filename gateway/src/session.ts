@@ -40,6 +40,15 @@ export class Session {
 
   /** Device whitelist the account is allowed to access (`deviceId -> DeviceItem`). */
   private readonly devices = new Map<string, DeviceItem>();
+  /**
+   * Camera control keys (`deviceId -> deviceSecrect`) of the current device snapshot. Kept next
+   * to {@link devices} so both are replaced together; never exposed through {@link listDevices}.
+   */
+  private readonly deviceSecrets = new Map<string, string>();
+  /** Monotonic counter handed to every device refresh ({@link beginDeviceRefresh}). */
+  private deviceSnapshotSeq = 0;
+  /** Sequence of the newest refresh whose snapshot was applied; older answers are discarded. */
+  private appliedDeviceSnapshotSeq = 0;
   /** True once the upstream device whitelist has been fetched for this login. */
   hasLoadedDevices = false;
   /** Active, unexpired playback grants keyed by their unique `grantId`. */
@@ -101,25 +110,90 @@ export class Session {
     return true;
   }
 
-  /** Replaces the cached device whitelist. No-op after {@link destroy}. */
-  cacheDevices(devices: readonly DeviceItem[]): void {
+  /**
+   * Opens a new device refresh and returns its sequence number for {@link cacheDevices}.
+   *
+   * Refreshes run concurrently (e.g. two tabs calling `GET /api/devices`); the number lets the
+   * session tell which answer is the newest, so an older request that finishes late is dropped
+   * instead of resurrecting removed devices or stale control keys.
+   */
+  beginDeviceRefresh(): number {
+    return ++this.deviceSnapshotSeq;
+  }
+
+  /**
+   * Replaces the cached device whitelist (and, when given, the matching control keys).
+   *
+   * A sequenced call (`refreshSeq` from {@link beginDeviceRefresh}) is discarded when a newer
+   * refresh has already been applied; an unsequenced (legacy) call counts as the newest snapshot.
+   * Secrets are only ever stored for devices present in the very same snapshot, and keys of
+   * devices that disappeared are pruned even when the call carries no secret map.
+   *
+   * Returns whether the snapshot was applied. No-op returning `false` after {@link destroy}.
+   */
+  cacheDevices(
+    devices: readonly DeviceItem[],
+    deviceSecrets?: ReadonlyMap<string, string>,
+    refreshSeq?: number,
+  ): boolean {
+    if (this._destroyed) return false;
+    if (refreshSeq !== undefined) {
+      if (refreshSeq < this.appliedDeviceSnapshotSeq) return false;
+      this.appliedDeviceSnapshotSeq = refreshSeq;
+    } else {
+      this.appliedDeviceSnapshotSeq = ++this.deviceSnapshotSeq;
+    }
     this.hasLoadedDevices = true;
-    if (this._destroyed) return;
+
+    // One synchronous block: no await between clearing and refilling, so no other request can
+    // ever observe an empty or half-applied whitelist.
     this.devices.clear();
     for (const device of devices) this.devices.set(device.deviceId, device);
+
+    if (deviceSecrets !== undefined) {
+      this.deviceSecrets.clear();
+      for (const [deviceId, secret] of deviceSecrets) {
+        if (this.devices.has(deviceId) && secret.trim().length > 0) {
+          this.deviceSecrets.set(deviceId, secret);
+        }
+      }
+    } else {
+      for (const deviceId of [...this.deviceSecrets.keys()]) {
+        if (!this.devices.has(deviceId)) this.deviceSecrets.delete(deviceId);
+      }
+    }
+    return true;
   }
 
   /** Lifecycle-contract alias for {@link cacheDevices}. */
-  setDevices(devices: readonly DeviceItem[]): void {
-    this.cacheDevices(devices);
+  setDevices(devices: readonly DeviceItem[], deviceSecrets?: ReadonlyMap<string, string>): void {
+    this.cacheDevices(devices, deviceSecrets);
   }
 
+  /** Browser-safe copies of the whitelist; control keys are never part of a {@link DeviceItem}. */
   listDevices(): DeviceItem[] {
     return [...this.devices.values()].map(device => ({ ...device }));
   }
 
   getDevice(deviceId: string): DeviceItem | undefined {
     return this.devices.get(deviceId);
+  }
+
+  /** Server-side camera control key of one owned device (`undefined` after {@link destroy}). */
+  getDeviceSecret(deviceId: string): string | undefined {
+    if (this._destroyed) return undefined;
+    return this.deviceSecrets.get(deviceId);
+  }
+
+  /**
+   * Looks up an owned device together with its control key from the same snapshot, so a command
+   * can never be encrypted with a key that belongs to a different device list state.
+   */
+  getDeviceWithSecret(deviceId: string): { device: DeviceItem; secret: string | undefined } | undefined {
+    if (this._destroyed) return undefined;
+    const device = this.devices.get(deviceId);
+    if (!device) return undefined;
+    return { device, secret: this.deviceSecrets.get(deviceId) };
   }
 
   ownsDevice(deviceId: string): boolean {
@@ -208,9 +282,14 @@ export class Session {
     this.activeStreams.delete(controller);
   }
 
-  /** Invalidates the session forever: clears grants and aborts every active relay stream. */
+  /**
+   * Invalidates the session forever: forgets the whitelist and every control key, clears grants
+   * and aborts every active relay stream.
+   */
   destroy(): void {
     this._destroyed = true;
+    this.devices.clear();
+    this.deviceSecrets.clear();
     this.grants.clear();
     this.latestGrantIds.clear();
     this.abortAllStreams();

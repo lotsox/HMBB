@@ -4,7 +4,9 @@
  * The Android XP2P bridge runs on the same machine (`RELAY_ORIGIN`, default
  * `http://127.0.0.1:19001`) and is the only component that talks to the camera. The gateway
  * hands it the short-lived `xp2pInfo` ticket over loopback and streams the resulting FLV bytes
- * straight back to the browser.
+ * straight back to the browser. Control commands take the same loopback path and come back as
+ * `{ ok: true, response }` carrying the raw device answer, which is classified into a
+ * {@link RelayCommandOutcome}.
  */
 import { Readable } from "node:stream";
 
@@ -97,26 +99,168 @@ export interface RelayCommandRequest {
   rawCommand: string;
 }
 
-/** `POST /command` on the loopback relay. Returns `true` for any 2xx answer. */
+/**
+ * What became of one relayed command.
+ *
+ * - `confirmed`: the device answered with a recognisable acknowledgement / telemetry snapshot.
+ * - `pending`:   relayed, but the device answer was empty or not interpretable (not an error).
+ * - `rejected`:  the device explicitly refused the command.
+ * - `timeout`:   the relay gave up waiting for the device (HTTP 504).
+ * - `unavailable`: the relay could not be reached or did not answer with its own envelope.
+ */
+export type RelayCommandOutcome =
+  | { status: "confirmed"; deviceResponse: string }
+  | { status: "pending" }
+  | { status: "rejected" }
+  | { status: "timeout" }
+  | { status: "unavailable" };
+
+export type DeviceResponseClass = "confirmed" | "pending" | "rejected";
+
+/** Plain-text device answers that are explicit refusals. */
+const PLAIN_REJECTION = /^(fail|failed|error|err|invalid|denied|unauthorized|rejected)\b/i;
+/** Plain-text device answers that are explicit acknowledgements. */
+const PLAIN_CONFIRMATION = /^(ok|success|0|true)$/i;
+/** `status`/`result` string values that mean refusal / success respectively. */
+const RESULT_REJECTION = /^(fail|failed|error|err|invalid|denied|unauthorized|rejected)$/i;
+const RESULT_CONFIRMATION = /^(ok|success)$/i;
+
+/**
+ * Keys the baby2 firmware reports back in its `Baby2Data` telemetry/settings snapshot after a
+ * control command. Seeing any of them means the device processed the command and answered with
+ * its state, which is as good as an explicit `ok`.
+ */
+const BABY2_DATA_KEYS: ReadonlySet<string> = new Set([
+  "fh",
+  "fv",
+  "led",
+  "ptz_track",
+  "force_rgb",
+  "cry_detect_sense",
+  "sleep_tracking",
+  "disable_logo_disp",
+  "volume",
+  "temp",
+  "humi",
+  "rssi",
+  "version",
+  "music0",
+  "music1",
+  "devicename",
+  "nightvision",
+  "ir",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Classifies the raw device answer forwarded by the relay (`{ ok: true, response }`).
+ *
+ * Explicit rejections always win over success-looking fields, because firmware often answers
+ * `{"code": -1, "led": 1}` on a refused write. Anything unrecognised -- empty text, opaque text,
+ * JSON arrays/scalars, objects without a known key -- is `pending`, never an error: the command
+ * was delivered, we simply cannot vouch for the device's reaction.
+ */
+export function classifyDeviceResponse(rawResponse: string): DeviceResponseClass {
+  const trimmed = rawResponse.trim();
+  if (trimmed.length === 0) return "pending";
+  if (PLAIN_REJECTION.test(trimmed)) return "rejected";
+  if (PLAIN_CONFIRMATION.test(trimmed)) return "confirmed";
+  if (!trimmed.startsWith("{")) return "pending";
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return "pending";
+  }
+  if (!isPlainObject(parsed)) return "pending";
+  const obj: Record<string, unknown> = parsed;
+
+  // Rejection first: a mixed payload that carries any failure marker is a refusal.
+  if (obj.ok === false || obj.success === false) return "rejected";
+  if (Boolean(obj.error)) return "rejected";
+  for (const key of ["code", "ret", "errcode"]) {
+    const value = obj[key];
+    if (value === undefined || value === null || value === "") continue;
+    const n = Number(value);
+    if (Number.isFinite(n) && n !== 0 && n !== 200) return "rejected";
+  }
+  for (const key of ["status", "result"]) {
+    const value = obj[key];
+    if (typeof value === "string" && RESULT_REJECTION.test(value.trim())) return "rejected";
+  }
+
+  // Positive confirmation.
+  if (Object.keys(obj).length === 0) return "pending";
+  if (obj.ok === true || obj.success === true) return "confirmed";
+  if (obj.code === 0 || obj.code === "0" || obj.ret === 0 || obj.ret === "0") return "confirmed";
+  for (const key of ["status", "result"]) {
+    const value = obj[key];
+    if (typeof value === "string" && RESULT_CONFIRMATION.test(value.trim())) return "confirmed";
+  }
+  for (const key of Object.keys(obj)) {
+    if (BABY2_DATA_KEYS.has(key.toLowerCase())) return "confirmed";
+  }
+  return "pending";
+}
+
+/**
+ * `POST /command` on the loopback relay and classification of the device's answer.
+ *
+ * The relay envelope is strict: a 2xx body must be `{ ok: true, response: <string> }`. Anything
+ * else (network failure, non-2xx, malformed JSON, a different envelope) is `unavailable`, so a
+ * misbehaving relay can never be mistaken for a device acknowledgement. HTTP 504 maps to
+ * `timeout`; `response` itself is classified by {@link classifyDeviceResponse}. Never throws.
+ */
 export async function sendRelayCommand(
   fetchFn: FetchFn,
   relayOrigin: string,
   request: RelayCommandRequest,
   signal?: AbortSignal,
-): Promise<boolean> {
-  const response = await fetchFn(joinRelay(relayOrigin, "command"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({
-      productId: request.productId,
-      deviceName: request.p2pDeviceName,
-      xp2pInfo: request.xp2pInfo,
-      cmdPayload: request.cmdPayload,
-      rawCommand: request.rawCommand,
-    }),
-    signal,
-  });
-  return response.ok;
+): Promise<RelayCommandOutcome> {
+  let response: Response;
+  try {
+    response = await fetchFn(joinRelay(relayOrigin, "command"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        productId: request.productId,
+        deviceName: request.p2pDeviceName,
+        xp2pInfo: request.xp2pInfo,
+        cmdPayload: request.cmdPayload,
+        rawCommand: request.rawCommand,
+      }),
+      signal,
+    });
+  } catch {
+    return { status: "unavailable" };
+  }
+
+  if (response.status === 504) return { status: "timeout" };
+  if (!response.ok) return { status: "unavailable" };
+
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch {
+    return { status: "unavailable" };
+  }
+  if (!isPlainObject(parsed) || parsed.ok !== true || typeof parsed.response !== "string") {
+    return { status: "unavailable" };
+  }
+  const deviceResponse: string = parsed.response;
+
+  switch (classifyDeviceResponse(deviceResponse)) {
+    case "confirmed":
+      return { status: "confirmed", deviceResponse };
+    case "rejected":
+      return { status: "rejected" };
+    default:
+      return { status: "pending" };
+  }
 }
 
 /** Convenience adapter used by routes to map an owned device -> relay metadata. */

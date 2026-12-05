@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildXp2pCmdPayload, type CameraCommand } from "../src/commands.js";
 import { decryptPostBodyForTest } from "../src/crypto.js";
 import { buildApp, type BuildAppDeps } from "../src/server.js";
+import { Session } from "../src/session.js";
 
 /* ------------------------------------------------------------------ */
 /* Fixtures / fake upstream + relay                                    */
@@ -126,7 +127,7 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
         status: 200,
         headers: { "content-type": "video/x-flv" },
       }),
-    relayCommand: () => jsonResponse({ ok: true }),
+    relayCommand: () => jsonResponse({ ok: true, response: "" }),
   };
 
   const fetchFn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
@@ -1065,11 +1066,12 @@ describe("POST /api/devices/:id/command", () => {
       productId: "PROD-TENCENT",
       deviceName: "P2P-TENCENT",
       xp2pInfo: "XP2P-TICKET-abc123",
-      cmdPayload: buildXp2pCmdPayload(command, PHONE, "DEV-TENCENT"),
+      cmdPayload: buildXp2pCmdPayload(command, PHONE, "SECRET-DEVICE-KEY"),
       rawCommand: `UYTKZ,UP,${PHONE}`,
     });
     expect(relayBody.cmdPayload).toContain("action=user_define&channel=0&cmd=");
     expect(relayBody.cmdPayload).not.toContain("UYTKZ,UP");
+    expect(relayBody.cmdPayload).not.toBe(buildXp2pCmdPayload(command, PHONE, "DEV-TENCENT"));
   });
 
   it("forwards FORCE_RGB,1 for night vision", async () => {
@@ -1087,9 +1089,131 @@ describe("POST /api/devices/:id/command", () => {
 
     expect(response.statusCode).toBe(200);
     const relayBody = JSON.parse(relayCalls(h.world, "/command")[0].body) as Record<string, string>;
-    expect(relayBody.cmdPayload).toBe(buildXp2pCmdPayload(command, PHONE, "DEV-TENCENT"));
+    expect(relayBody.cmdPayload).toBe(buildXp2pCmdPayload(command, PHONE, "SECRET-DEVICE-KEY"));
     expect(relayBody.rawCommand).toBe("FORCE_RGB,1");
     expect(relayBody.cmdPayload).not.toContain("FORCE_RGB,1");
+  });
+
+  it("reports confirmed=true for Baby2Data JSON and OK acks, pending for empty/{}/opaque, 502 on rejection, 504 on timeout, 503 on malformed envelope", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const cases: Array<{
+      relay: () => Response;
+      status: number;
+      body: Record<string, unknown>;
+    }> = [
+      {
+        relay: () => jsonResponse({ ok: true, response: '{"LED":"1","FH":"0"}' }),
+        status: 200,
+        body: { ok: true, relayed: true, confirmed: true, message: "设备已确认执行" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true, response: "OK" }),
+        status: 200,
+        body: { ok: true, relayed: true, confirmed: true, message: "设备已确认执行" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true, response: "{}" }),
+        status: 200,
+        body: { ok: true, relayed: true, confirmed: false, message: "指令已转发至本地中继（待设备确认）" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true, response: "opaque-reply" }),
+        status: 200,
+        body: { ok: true, relayed: true, confirmed: false, message: "指令已转发至本地中继（待设备确认）" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true, response: '{"code":"-1","msg":"bad"}' }),
+        status: 502,
+        body: { ok: false, reason: "device_rejected" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true, response: "FAIL" }),
+        status: 502,
+        body: { ok: false, reason: "device_rejected" },
+      },
+      {
+        relay: () => jsonResponse({ ok: false, error: "command timed out" }, 504),
+        status: 504,
+        body: { ok: false, reason: "command_timeout" },
+      },
+      {
+        relay: () => jsonResponse({ ok: true }),
+        status: 503,
+        body: { ok: false, reason: "relay_unavailable" },
+      },
+    ];
+
+    for (const entry of cases) {
+      h.world.relayCommand = entry.relay;
+      const res = await h.app.inject({
+        method: "POST",
+        url: "/api/devices/DEV-TENCENT/command",
+        headers: { cookie },
+        payload: { type: "led", enabled: true },
+      });
+      expect(res.statusCode).toBe(entry.status);
+      expect(res.json()).toMatchObject(entry.body);
+    }
+  });
+
+  it("returns 422 missing_fields and never dispatches when deviceSecrect is missing", async () => {
+    const h = await setup();
+    h.world.devices.body = {
+      is_success: 1,
+      data: [
+        {
+          deviceId: "DEV-NO-SECRET",
+          deviceName: "无密钥设备",
+          p2pDeviceName: "P2P-NO-SECRET",
+          online: 1,
+          deviceType: "30",
+          productId: "PROD-NO-SECRET",
+        },
+      ],
+    };
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const res = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-NO-SECRET/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(res.statusCode).toBe(422);
+    expect(res.json()).toMatchObject({ ok: false, reason: "missing_fields" });
+    expect(relayCalls(h.world, "/command")).toHaveLength(0);
+  });
+
+  it("discards a stale overlapping device refresh so an old secret cannot be resurrected", () => {
+    const session = new Session({
+      token: INITIAL_TOKEN,
+      userId: String(USER_ID),
+      phone: PHONE,
+      displayName: "测试家长",
+      uniqueDevice: "uuid-test",
+    });
+
+    const seq1 = session.beginDeviceRefresh();
+    const seq2 = session.beginDeviceRefresh();
+    const devA = {
+      deviceId: "DEV-A",
+      deviceName: "A",
+      p2pDeviceName: "P2P-A",
+      online: true,
+      onlineStatus: "online" as const,
+      deviceType: "30",
+      productId: "PROD-A",
+      protocol: "tencent" as const,
+      canControl: true,
+    };
+    expect(session.cacheDevices([devA], new Map([["DEV-A", "NEW-SECRET"]]), seq2)).toBe(true);
+    // Older refresh (seq1) finishes later with OLD-SECRET -> must be discarded.
+    expect(session.cacheDevices([devA], new Map([["DEV-A", "OLD-SECRET"]]), seq1)).toBe(false);
+    expect(session.getDeviceSecret("DEV-A")).toBe("NEW-SECRET");
   });
 
   it("forbids commands on a shared device with permissionControl=0", async () => {
