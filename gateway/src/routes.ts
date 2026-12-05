@@ -877,11 +877,11 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     let durationSec = 60;
     if (rawDuration !== undefined) {
       const parsed = parsePositiveInt(rawDuration);
-      if (parsed === null || parsed < 10 || parsed > 1800) {
+      if (parsed === null || parsed < 10 || parsed > 7200) {
         return reply.code(400).send({
           ok: false,
           reason: "invalid_duration",
-          message: "保存时长须在 10 到 1800 秒之间",
+          message: "保存时长须在 10 到 7200 秒（2 小时）之间",
         });
       }
       durationSec = parsed;
@@ -914,7 +914,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         intentionalStop = true;
         controller.abort();
       },
-      Math.max(60_000, durationSec * 2_000 + 30_000),
+      Math.max(120_000, durationSec * 2_000 + 60_000),
     );
     const cleanup = (): void => {
       if (cleaned) return;
@@ -1076,11 +1076,11 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       let durationSec = 60;
       if (body?.duration !== undefined) {
         const parsedDuration = parsePositiveInt(body.duration);
-        if (parsedDuration === null || parsedDuration < 10 || parsedDuration > 1800) {
+        if (parsedDuration === null || parsedDuration < 10 || parsedDuration > 7200) {
           return reply.code(400).send({
             ok: false,
             reason: "invalid_duration",
-            message: "保存时长须在 10 到 1800 秒之间",
+            message: "保存时长须在 10 到 7200 秒（2 小时）之间",
           });
         }
         durationSec = parsedDuration;
@@ -1155,13 +1155,14 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
 
       let cleaned = false;
       let intentionalStop = false;
+      let truncatedReason: "max_bytes" | "timeout" | null = null;
       const wallClockTimer = setTimeout(
         () => {
-          intentionalStop = true;
+          truncatedReason = "timeout";
           relayController.abort();
           uploadController.abort();
         },
-        Math.max(60_000, durationSec * 2_000 + 30_000),
+        Math.max(120_000, durationSec * 2_000 + 60_000),
       );
       const cleanup = (): void => {
         if (cleaned) return;
@@ -1189,7 +1190,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         const source = toNodeReadable(upstreamResponse);
         const limiter = createFlvDurationLimiter({
           durationSec,
-          onLimitReached: () => {
+          onLimitReached: reason => {
+            if (reason === "max_bytes") truncatedReason = "max_bytes";
             intentionalStop = true;
             relayController.abort();
             source.unpipe(limiter);
@@ -1224,6 +1226,13 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         );
         cleanup();
 
+        if (truncatedReason === "max_bytes") {
+          return reply.code(502).send({
+            ok: false,
+            reason: "stream_truncated",
+            message: "视频体积超出单文件上限，建议缩短分片时长后重试",
+          });
+        }
         if (result.bytes === 0) {
           return reply.code(502).send({
             ok: false,

@@ -404,10 +404,10 @@ export async function fetchRelayPlayback(
 export interface FlvDurationLimiterOptions {
   durationSec: number;
   maxBytes?: number;
-  onLimitReached?: () => void;
+  onLimitReached?: (reason: "duration" | "max_bytes") => void;
 }
 
-const DEFAULT_MAX_FLV_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_FLV_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_FLV_TAG_DATA_SIZE = 16 * 1024 * 1024;
 
 /**
@@ -428,11 +428,11 @@ export function createFlvDurationLimiter(options: FlvDurationLimiterOptions): Tr
   let firstMediaTsMs: number | null = null;
   let stopped = false;
 
-  const stopCleanly = (stream: Transform): void => {
+  const stopCleanly = (stream: Transform, reason: "duration" | "max_bytes"): void => {
     if (stopped) return;
     stopped = true;
     buf = Buffer.alloc(0);
-    onLimitReached?.();
+    onLimitReached?.(reason);
     stream.push(null);
   };
 
@@ -465,7 +465,7 @@ export function createFlvDurationLimiter(options: FlvDurationLimiterOptions): Tr
           return;
         }
         if (prefixLen > maxBytes) {
-          stopCleanly(this);
+          stopCleanly(this, "max_bytes");
           callback();
           return;
         }
@@ -499,7 +499,7 @@ export function createFlvDurationLimiter(options: FlvDurationLimiterOptions): Tr
           } else {
             const elapsedMs = tsMs >= firstMediaTsMs ? tsMs - firstMediaTsMs : 0;
             if (elapsedMs >= durationMs) {
-              stopCleanly(this);
+              stopCleanly(this, "duration");
               callback();
               return;
             }
@@ -507,7 +507,7 @@ export function createFlvDurationLimiter(options: FlvDurationLimiterOptions): Tr
         }
 
         if (bytesWritten + totalTagBytes > maxBytes) {
-          stopCleanly(this);
+          stopCleanly(this, "max_bytes");
           callback();
           return;
         }

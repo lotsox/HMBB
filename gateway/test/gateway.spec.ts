@@ -1612,12 +1612,13 @@ describe("SD-card playback & clip download", () => {
     expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT.flv?grant=${pbGrant}&startTime=1700000099`, headers: { cookie } })).statusCode).toBe(403);
     expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&startTime=1700000099`, headers: { cookie } })).statusCode).toBe(403);
 
-    // Invalid duration
+    // Invalid duration (min 10s, max 7200s / 2 hours)
     expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=5`, headers: { cookie } })).statusCode).toBe(400);
-    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=1801`, headers: { cookie } })).statusCode).toBe(400);
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=7201`, headers: { cookie } })).statusCode).toBe(400);
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=7200`, headers: { cookie } })).statusCode).toBe(200);
 
-    // Relay was never contacted by any rejected request
-    expect(relayCalls(h.world, "/live")).toHaveLength(0);
+    // Relay was never contacted by any rejected request (only the valid 7200s request)
+    expect(relayCalls(h.world, "/live")).toHaveLength(1);
   });
 
   it("handles split FLV chunks, discards incomplete trailing tag on EOF, and enforces maxBytes on tag boundary", async () => {

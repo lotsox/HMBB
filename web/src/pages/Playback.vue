@@ -25,6 +25,13 @@ import {
   type PlaybackSpeed,
   type SegmentOption,
 } from "../types";
+import {
+  isEventActiveAt,
+  resolveBabyStatus,
+  segmentHasEvents,
+  type BabyStatusMeta,
+} from "../utils/babyStatus";
+import { buildBatchChunkPlan, MAX_SAVE_CLIP_SEC, MIN_SAVE_CLIP_SEC } from "../utils/batchSave";
 
 const props = defineProps<{ deviceId: string }>();
 const toast = useToasts();
@@ -124,6 +131,75 @@ const dayEvents = computed(() => {
   return events.value
     .filter(ev => ev.timestamp >= bounds.start && ev.timestamp < bounds.end)
     .sort((a, b) => b.timestamp - a.timestamp);
+});
+
+type EventFilter = "all" | "alerts" | "sleep";
+const eventFilter = ref<EventFilter>("all");
+const onlyEventSegments = ref(false);
+
+const EVENT_FILTER_OPTIONS: ReadonlyArray<SegmentOption<EventFilter>> = [
+  { value: "all", label: "全部" },
+  { value: "alerts", label: "告警" },
+  { value: "sleep", label: "睡眠" },
+];
+
+const filteredDayEvents = computed(() => {
+  return dayEvents.value.filter(ev => {
+    const meta = resolveBabyStatus(ev);
+    if (eventFilter.value === "alerts") return meta.isAlert;
+    if (eventFilter.value === "sleep") return meta.tone === "sleep" || meta.tone === "info";
+    return true;
+  });
+});
+
+const visibleDaySegments = computed(() => {
+  if (!onlyEventSegments.value) return daySegments.value;
+  return daySegments.value.filter(seg => segmentHasEvents(seg, dayEvents.value));
+});
+
+interface TimelineEventMarker {
+  key: string;
+  leftPct: number;
+  timestamp: number;
+  meta: BabyStatusMeta;
+  title: string;
+}
+
+const timelineEvents = computed<TimelineEventMarker[]>(() => {
+  const bounds = dayBounds.value;
+  if (!bounds) return [];
+  return filteredDayEvents.value.map((ev, idx) => {
+    const meta = resolveBabyStatus(ev);
+    const leftPct = Math.min(99.5, Math.max(0, ((ev.timestamp - bounds.start) / 86400) * 100));
+    const detail = ev.details?.trim() ? ` · ${ev.details.trim()}` : "";
+    return {
+      key: `${ev.timestamp}-${idx}`,
+      leftPct,
+      timestamp: ev.timestamp,
+      meta,
+      title: `${formatClockTime(ev.timestamp)} ${meta.label}${detail}`,
+    };
+  });
+});
+
+const activeBabyEvents = computed(() => {
+  const head = playheadSec.value;
+  if (head === null || view.value !== "playing") return [];
+  const seen = new Set<string>();
+  const out: Array<{ key: string; meta: BabyStatusMeta; details: string }> = [];
+  for (const ev of dayEvents.value) {
+    if (!isEventActiveAt(ev, head)) continue;
+    const meta = resolveBabyStatus(ev);
+    if (seen.has(meta.label)) continue;
+    seen.add(meta.label);
+    out.push({
+      key: `${ev.timestamp}-${meta.label}`,
+      meta,
+      details: ev.details?.trim() || "",
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
 });
 
 interface TimelineBar {
@@ -551,15 +627,34 @@ async function toggleFullscreen(): Promise<void> {
 /* ------------------------------------------------------------------ */
 
 const saveStartTime = ref<number | null>(null);
-const saveDurationSec = ref<number>(60);
+const saveDurationSec = ref<number>(300);
+const customMinutes = ref<string>("5");
 const saving = ref(false);
 
 const DURATION_OPTIONS: ReadonlyArray<SegmentOption<number>> = [
-  { value: 60, label: "1分钟" },
-  { value: 180, label: "3分钟" },
-  { value: 300, label: "5分钟" },
-  { value: 600, label: "10分钟" },
+  { value: 60, label: "1分" },
+  { value: 300, label: "5分" },
+  { value: 900, label: "15分" },
+  { value: 1800, label: "30分" },
+  { value: 3600, label: "1小时" },
+  { value: 7200, label: "2小时" },
 ];
+
+watch(saveDurationSec, val => {
+  customMinutes.value = String(Math.max(1, Math.round(val / 60)));
+});
+
+function applyCustomMinutes(): void {
+  const mins = Number(customMinutes.value);
+  if (!Number.isFinite(mins) || mins < 1) {
+    customMinutes.value = "1";
+    saveDurationSec.value = 60;
+    return;
+  }
+  const clampedMins = Math.min(120, Math.round(mins));
+  customMinutes.value = String(clampedMins);
+  saveDurationSec.value = clampedMins * 60;
+}
 
 function syncSaveToPlayhead(): void {
   if (playheadSec.value !== null) {
@@ -570,7 +665,7 @@ function syncSaveToPlayhead(): void {
 
 async function downloadClip(startSec: number, durationSec: number): Promise<void> {
   if (saving.value) return;
-  const clampedDuration = Math.min(1800, Math.max(10, Math.round(durationSec)));
+  const clampedDuration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, Math.round(durationSec)));
   saving.value = true;
   try {
     const res = await getPlaybackStream(props.deviceId, startSec);
@@ -605,8 +700,180 @@ function saveCurrentSelection(): void {
 }
 
 function saveSegment(seg: PlaybackSegment): void {
-  const duration = Math.min(1800, Math.max(10, seg.endTime - seg.startTime));
+  const duration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, seg.endTime - seg.startTime));
   void downloadClip(seg.startTime, duration);
+}
+
+/* ------------------------------------------------------------------ */
+/* Serial batch save queue                                              */
+/* ------------------------------------------------------------------ */
+
+const selectedSegmentStarts = ref<number[]>([]);
+const batchChunkSec = ref<number>(1800);
+const batchActive = ref(false);
+const batchMode = ref<"webdav" | "local">("webdav");
+const batchTotal = ref(0);
+const batchDone = ref(0);
+const batchFailed = ref(0);
+const batchCurrentLabel = ref("");
+let batchRunSeq = 0;
+let batchAbort: AbortController | null = null;
+
+const BATCH_CHUNK_OPTIONS: ReadonlyArray<SegmentOption<number>> = [
+  { value: 900, label: "15分/段" },
+  { value: 1800, label: "30分/段" },
+  { value: 3600, label: "1小时/段" },
+  { value: 7200, label: "2小时/段" },
+];
+
+const selectedSegments = computed(() => {
+  const set = new Set(selectedSegmentStarts.value);
+  return daySegments.value.filter(seg => set.has(seg.startTime));
+});
+
+function isSegmentSelected(startTime: number): boolean {
+  return selectedSegmentStarts.value.includes(startTime);
+}
+
+function toggleSegmentSelect(startTime: number): void {
+  if (isSegmentSelected(startTime)) {
+    selectedSegmentStarts.value = selectedSegmentStarts.value.filter(s => s !== startTime);
+  } else {
+    selectedSegmentStarts.value = [...selectedSegmentStarts.value, startTime];
+  }
+}
+
+function selectAllVisibleSegments(): void {
+  selectedSegmentStarts.value = visibleDaySegments.value.map(s => s.startTime);
+}
+
+function selectEventSegments(): void {
+  selectedSegmentStarts.value = daySegments.value
+    .filter(seg => segmentHasEvents(seg, dayEvents.value))
+    .map(seg => seg.startTime);
+}
+
+function clearSegmentSelection(): void {
+  selectedSegmentStarts.value = [];
+}
+
+function cancelBatchSave(): void {
+  batchRunSeq++;
+  batchAbort?.abort();
+  batchAbort = null;
+  if (batchActive.value) {
+    batchActive.value = false;
+    toast.info("已取消批量保存队列");
+  }
+}
+
+async function fetchAndSaveLocalChunk(
+  deviceId: string,
+  startTime: number,
+  durationSec: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const res = await getPlaybackStream(deviceId, startTime);
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  if (IS_MOCK) return;
+  const url = `${res.downloadUrl}&duration=${encodeURIComponent(String(durationSec))}`;
+  const resp = await fetch(url, { signal });
+  if (!resp.ok) {
+    throw new Error(`下载失败（HTTP ${resp.status}）`);
+  }
+  const blob = await resp.blob();
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = `hmbb-playback-${Math.floor(startTime)}-${durationSec}s.flv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}
+
+async function startBatchSave(mode: "webdav" | "local"): Promise<void> {
+  if (batchActive.value || saving.value || webdavSaving.value) return;
+  if (selectedSegments.value.length === 0) {
+    toast.warning("请先勾选至少一个录像片段");
+    return;
+  }
+  if (mode === "webdav" && !webdavUseServer.value && !webdavUrl.value.trim()) {
+    webdavSettingsOpen.value = true;
+    toast.warning("请先填写 WebDAV 服务器地址");
+    return;
+  }
+
+  const plan = buildBatchChunkPlan(selectedSegments.value, batchChunkSec.value);
+  if (plan.skippedShortSegments.length > 0) {
+    toast.info(`已跳过 ${plan.skippedShortSegments.length} 个不足 10 秒的短片段`);
+  }
+  if (plan.tasks.length === 0) {
+    toast.warning("没有满足最低 10 秒要求的可保存片段");
+    return;
+  }
+
+  const runSeq = ++batchRunSeq;
+  const targetDeviceId = props.deviceId;
+  const controller = new AbortController();
+  batchAbort = controller;
+  batchActive.value = true;
+  batchMode.value = mode;
+  batchTotal.value = plan.tasks.length;
+  batchDone.value = 0;
+  batchFailed.value = 0;
+  batchCurrentLabel.value = "";
+
+  const failedSegmentStarts = new Set<number>();
+
+  for (const task of plan.tasks) {
+    if (runSeq !== batchRunSeq || controller.signal.aborted) break;
+    batchCurrentLabel.value = `${formatClockTime(task.startTime)} (${formatDuration(task.durationSec)})`;
+    try {
+      if (mode === "webdav") {
+        await savePlaybackToWebdav(
+          targetDeviceId,
+          task.startTime,
+          task.durationSec,
+          buildWebdavPayload(),
+        );
+      } else {
+        await fetchAndSaveLocalChunk(
+          targetDeviceId,
+          task.startTime,
+          task.durationSec,
+          controller.signal,
+        );
+      }
+      if (runSeq !== batchRunSeq) return;
+      batchDone.value += 1;
+    } catch (err) {
+      if (runSeq !== batchRunSeq) return;
+      if (err instanceof DOMException && err.name === "AbortError") break;
+      batchFailed.value += 1;
+      failedSegmentStarts.add(task.segmentStart);
+      toast.error(
+        `${formatClockTime(task.startTime)} 保存失败：${err instanceof ApiError ? err.message : describeError(err)}`,
+      );
+    }
+  }
+
+  if (runSeq !== batchRunSeq) return;
+  batchActive.value = false;
+  batchAbort = null;
+  batchCurrentLabel.value = "";
+
+  // Keep only failed segments selected so the user can retry them cleanly without re-uploading succeeded ones.
+  selectedSegmentStarts.value = [...failedSegmentStarts];
+  if (batchFailed.value === 0) {
+    toast.success(`批量保存完成，共 ${batchDone.value} 个片段`);
+  } else {
+    toast.warning(`批量保存结束：成功 ${batchDone.value} 个，失败 ${batchFailed.value} 个（已保留失败项勾选）`);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -730,7 +997,7 @@ async function saveToWebdav(startSec: number, durationSec: number): Promise<void
     toast.warning("请先填写 WebDAV 服务器地址");
     return;
   }
-  const clampedDuration = Math.min(1800, Math.max(10, Math.round(durationSec)));
+  const clampedDuration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, Math.round(durationSec)));
   webdavSaving.value = true;
   webdavLastSaved.value = "";
   try {
@@ -755,7 +1022,7 @@ function saveCurrentToWebdav(): void {
 }
 
 function saveSegmentToWebdav(seg: PlaybackSegment): void {
-  const duration = Math.min(1800, Math.max(10, seg.endTime - seg.startTime));
+  const duration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, seg.endTime - seg.startTime));
   void saveToWebdav(seg.startTime, duration);
 }
 
@@ -818,6 +1085,8 @@ async function loadRecords(): Promise<void> {
 watch(
   () => props.deviceId,
   () => {
+    cancelBatchSave();
+    selectedSegmentStarts.value = [];
     teardownPlayer();
     activeStartTime.value = null;
     saveStartTime.value = null;
@@ -826,6 +1095,10 @@ watch(
     void loadRecords();
   },
 );
+
+watch(selectedDate, () => {
+  selectedSegmentStarts.value = [];
+});
 
 onMounted(() => {
   document.addEventListener("fullscreenchange", syncFullscreenState);
@@ -837,6 +1110,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   loadSeq++;
   playSeq++;
+  cancelBatchSave();
   document.removeEventListener("fullscreenchange", syncFullscreenState);
   document.removeEventListener("webkitfullscreenchange", syncFullscreenState);
   teardownPlayer();
@@ -955,6 +1229,19 @@ onBeforeUnmount(() => {
             <span class="spinner" />
           </div>
 
+          <div v-if="activeBabyEvents.length > 0" class="stage__status" aria-live="polite">
+            <span
+              v-for="item in activeBabyEvents"
+              :key="item.key"
+              class="status-pill"
+              :class="`status-pill--${item.meta.tone}`"
+            >
+              <span class="status-pill__dot" :style="{ background: item.meta.color }" />
+              <span>{{ item.meta.label }}</span>
+              <span v-if="item.details" class="status-pill__detail">· {{ item.details }}</span>
+            </span>
+          </div>
+
           <div v-if="view === 'playing' || view === 'paused'" class="hud">
             <span class="hud__tag">回放 {{ speed }}x</span>
             <span class="hud__meta">
@@ -979,6 +1266,13 @@ onBeforeUnmount(() => {
         <div v-if="indexState === 'ready' && selectedDate" class="timeline">
           <div class="timeline__head">
             <span class="timeline__label">{{ selectedDate }} 全天录像时间轴（点击跳转）</span>
+            <SegmentedControl
+              v-if="dayEvents.length > 0"
+              v-model="eventFilter"
+              :options="EVENT_FILTER_OPTIONS"
+              size="sm"
+              aria-label="宝宝状态事件筛选"
+            />
             <span v-if="playheadSec" class="timeline__now mono">{{ formatClockTime(playheadSec) }}</span>
           </div>
           <div class="timeline__track" role="slider" aria-label="录像时间轴" @click="onTimelineClick">
@@ -988,6 +1282,16 @@ onBeforeUnmount(() => {
               class="timeline__bar"
               :style="{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }"
               :title="bar.label"
+            />
+            <button
+              v-for="ev in timelineEvents"
+              :key="ev.key"
+              type="button"
+              class="timeline__event"
+              :style="{ left: `${ev.leftPct}%`, background: ev.meta.color }"
+              :title="ev.title"
+              :aria-label="ev.title"
+              @click.stop="playAt(ev.timestamp)"
             />
             <div
               v-if="playheadPct !== null"
@@ -1076,8 +1380,22 @@ onBeforeUnmount(() => {
                 用当前进度
               </button>
             </div>
-            <div class="save-box__row">
-              <span class="save-box__label">保存时长</span>
+            <div class="save-box__row save-box__row--col">
+              <div class="save-box__row-head">
+                <span class="save-box__label">保存时长（最长 2 小时）</span>
+                <label class="custom-min">
+                  <span>自定义</span>
+                  <input
+                    v-model="customMinutes"
+                    class="custom-min__input mono"
+                    type="number"
+                    min="1"
+                    max="120"
+                    @change="applyCustomMinutes"
+                  />
+                  <span>分钟</span>
+                </label>
+              </div>
               <SegmentedControl
                 v-model="saveDurationSec"
                 :options="DURATION_OPTIONS"
@@ -1166,14 +1484,93 @@ onBeforeUnmount(() => {
             </p>
           </section>
 
-          <!-- Segments list -->
+          <!-- Segments list + batch save -->
           <section class="ctl">
-            <h3 class="ctl__title">
-              <Icon name="history" :size="16" />当日录像片段（{{ daySegments.length }} 段）
-            </h3>
+            <div class="seg-head">
+              <h3 class="ctl__title">
+                <Icon name="history" :size="16" />当日片段（{{ visibleDaySegments.length }}）
+              </h3>
+              <label v-if="dayEvents.length > 0" class="webdav-cfg__check">
+                <input v-model="onlyEventSegments" type="checkbox" />
+                <span>仅含宝宝状态</span>
+              </label>
+            </div>
+
+            <div class="batch-bar">
+              <div class="batch-bar__sel">
+                <button class="btn btn--ghost btn--xs" type="button" :disabled="batchActive" @click="selectAllVisibleSegments">
+                  全选
+                </button>
+                <button
+                  v-if="dayEvents.length > 0"
+                  class="btn btn--ghost btn--xs"
+                  type="button"
+                  :disabled="batchActive"
+                  @click="selectEventSegments"
+                >
+                  仅选事件
+                </button>
+                <button
+                  v-if="selectedSegmentStarts.length > 0"
+                  class="btn btn--ghost btn--xs"
+                  type="button"
+                  :disabled="batchActive"
+                  @click="clearSegmentSelection"
+                >
+                  清空 ({{ selectedSegmentStarts.length }})
+                </button>
+              </div>
+              <SegmentedControl
+                v-model="batchChunkSec"
+                :options="BATCH_CHUNK_OPTIONS"
+                :disabled="batchActive"
+                size="sm"
+                aria-label="长片段分片时长"
+              />
+            </div>
+
+            <div v-if="selectedSegmentStarts.length > 0 || batchActive" class="batch-actions">
+              <template v-if="!batchActive">
+                <button
+                  class="btn btn--primary btn--sm"
+                  type="button"
+                  :disabled="saving || webdavSaving"
+                  @click="startBatchSave('webdav')"
+                >
+                  <Icon name="cloud" :size="14" />
+                  <span>批量传 WebDAV ({{ selectedSegmentStarts.length }})</span>
+                </button>
+                <button
+                  class="btn btn--ghost btn--sm"
+                  type="button"
+                  :disabled="saving || webdavSaving"
+                  @click="startBatchSave('local')"
+                >
+                  <Icon name="download" :size="14" />
+                  <span>批量下载 ({{ selectedSegmentStarts.length }})</span>
+                </button>
+              </template>
+              <div v-else class="batch-progress">
+                <div class="batch-progress__row">
+                  <span>
+                    {{ batchMode === "webdav" ? "正在批量上传" : "正在批量下载" }}
+                    {{ batchDone + batchFailed }}/{{ batchTotal }}
+                    <template v-if="batchCurrentLabel"> · {{ batchCurrentLabel }}</template>
+                  </span>
+                  <button class="btn btn--ghost btn--xs" type="button" @click="cancelBatchSave">取消</button>
+                </div>
+                <div class="batch-progress__bar">
+                  <div
+                    class="batch-progress__fill"
+                    :style="{ width: `${batchTotal ? ((batchDone + batchFailed) / batchTotal) * 100 : 0}%` }"
+                  />
+                </div>
+              </div>
+            </div>
+
             <div class="seg-list">
               <div
-                v-for="seg in daySegments"
+                v-for="seg in visibleDaySegments"
                 :key="seg.startTime"
                 class="seg-item"
                 :class="{
@@ -1181,6 +1578,14 @@ onBeforeUnmount(() => {
                     playheadSec !== null && playheadSec >= seg.startTime && playheadSec <= seg.endTime,
                 }"
               >
+                <input
+                  type="checkbox"
+                  class="seg-item__chk"
+                  :checked="isSegmentSelected(seg.startTime)"
+                  :disabled="batchActive"
+                  :aria-label="`选择 ${formatClockTime(seg.startTime)} 片段`"
+                  @change="toggleSegmentSelect(seg.startTime)"
+                />
                 <button class="seg-item__play" type="button" @click="playAt(seg.startTime)">
                   <span class="seg-item__time mono">
                     {{ formatClockTime(seg.startTime) }} – {{ formatClockTime(seg.endTime) }}
@@ -1192,7 +1597,7 @@ onBeforeUnmount(() => {
                   type="button"
                   title="下载该片段到本地"
                   aria-label="下载该片段到本地"
-                  :disabled="saving || webdavSaving"
+                  :disabled="saving || webdavSaving || batchActive"
                   @click="saveSegment(seg)"
                 >
                   <Icon name="download" :size="15" />
@@ -1202,7 +1607,7 @@ onBeforeUnmount(() => {
                   type="button"
                   title="保存该片段到 WebDAV"
                   aria-label="保存该片段到 WebDAV"
-                  :disabled="webdavSaving || saving"
+                  :disabled="webdavSaving || saving || batchActive"
                   @click="saveSegmentToWebdav(seg)"
                 >
                   <Icon name="cloud" :size="15" />
@@ -1212,18 +1617,21 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- Events list -->
-          <section v-if="dayEvents.length > 0" class="ctl">
-            <h3 class="ctl__title"><Icon name="info" :size="16" />当日侦测事件（{{ dayEvents.length }} 条）</h3>
+          <section v-if="filteredDayEvents.length > 0" class="ctl">
+            <h3 class="ctl__title"><Icon name="info" :size="16" />当日宝宝状态事件（{{ filteredDayEvents.length }} 条）</h3>
             <div class="seg-list seg-list--compact">
               <button
-                v-for="(ev, idx) in dayEvents"
+                v-for="(ev, idx) in filteredDayEvents"
                 :key="`${ev.timestamp}-${idx}`"
                 class="seg-item seg-item--event"
                 type="button"
                 @click="playAt(ev.timestamp)"
               >
                 <span class="mono">{{ formatClockTime(ev.timestamp) }}</span>
-                <span class="seg-item__ev">{{ ev.details || ev.eventType || "事件" }}</span>
+                <span class="status-tag" :class="`status-tag--${resolveBabyStatus(ev).tone}`">
+                  {{ resolveBabyStatus(ev).label }}
+                </span>
+                <span v-if="ev.details" class="seg-item__ev">{{ ev.details }}</span>
               </button>
             </div>
           </section>
@@ -1705,6 +2113,197 @@ onBeforeUnmount(() => {
 .btn--xs {
   padding: 3px 8px;
   font-size: 11px;
+}
+
+.stage__status {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  backdrop-filter: blur(6px);
+}
+
+.status-pill--danger {
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(127, 29, 29, 0.78);
+}
+
+.status-pill--warn {
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(120, 53, 15, 0.78);
+}
+
+.status-pill--sleep {
+  border-color: rgba(129, 140, 248, 0.65);
+  background: rgba(49, 46, 129, 0.78);
+}
+
+.status-pill__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.status-pill__detail {
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.84);
+}
+
+.timeline__event {
+  position: absolute;
+  top: 2px;
+  width: 6px;
+  height: 24px;
+  margin-left: -3px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  border-radius: 3px;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.timeline__event:hover {
+  transform: scaleX(1.35);
+}
+
+.save-box__row--col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.save-box__row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.custom-min {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.custom-min__input {
+  width: 52px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: rgba(10, 14, 19, 0.75);
+  color: var(--text);
+  font-size: 12px;
+  text-align: center;
+}
+
+.seg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.batch-bar__sel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.batch-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.batch-progress {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.08);
+  font-size: 12px;
+}
+
+.batch-progress__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.batch-progress__bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.batch-progress__fill {
+  height: 100%;
+  background: var(--accent, #38bdf8);
+  transition: width 0.2s ease;
+}
+
+.seg-item__chk {
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.status-tag {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.status-tag--danger {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.status-tag--warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.status-tag--sleep {
+  background: rgba(129, 140, 248, 0.2);
+  color: #c7d2fe;
+}
+
+.status-tag--info {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
 }
 
 @media (max-width: 1080px) {
