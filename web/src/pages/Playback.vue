@@ -11,6 +11,7 @@ import {
 } from "../api";
 import Icon from "../components/Icon.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
+import VolumeControl from "../components/VolumeControl.vue";
 import { useToasts } from "../composables/useToast";
 import { navigate, routes } from "../router";
 import { devicesState, findDevice, loadDevices } from "../store";
@@ -163,6 +164,20 @@ const disconnectMessage = ref("请重新选择时间点或点击重试");
 const buffering = ref(false);
 const resolution = ref("");
 const muted = ref(true);
+const VOLUME_STORAGE_KEY = "hmbb:volume";
+function loadSavedVolume(): number {
+  try {
+    const raw = window.localStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return Math.min(100, Math.max(0, Math.round(parsed)));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 80;
+}
+const volume = ref<number>(loadSavedVolume());
 const videoEl = ref<HTMLVideoElement | null>(null);
 const stageFrameEl = ref<HTMLElement | null>(null);
 
@@ -296,6 +311,7 @@ function attachPlayer(url: string, seq: number): void {
   });
 
   video.muted = muted.value;
+  video.volume = volume.value / 100;
   p.attachMediaElement(video);
   p.load();
   Promise.resolve(p.play()).catch((err: unknown) => {
@@ -399,13 +415,20 @@ function onVideoError(): void {
   view.value = "disconnected";
 }
 
-function toggleMute(): void {
-  muted.value = !muted.value;
-}
-
 watch(muted, value => {
   const video = videoEl.value;
   if (video) video.muted = value;
+});
+
+watch(volume, value => {
+  const clamped = Math.min(100, Math.max(0, Math.round(value)));
+  const video = videoEl.value;
+  if (video) video.volume = clamped / 100;
+  try {
+    window.localStorage.setItem(VOLUME_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore storage errors
+  }
 });
 
 function onTimelineClick(event: MouseEvent): void {
@@ -785,15 +808,7 @@ onBeforeUnmount(() => {
               <template v-if="resolution"> · {{ resolution }}</template>
             </span>
             <span class="hud__spacer" />
-            <button
-              class="hud__btn"
-              type="button"
-              :aria-label="muted ? '取消静音' : '静音'"
-              :title="muted ? '取消静音' : '静音'"
-              @click="toggleMute"
-            >
-              <Icon :name="muted ? 'volume-x' : 'volume'" :size="18" />
-            </button>
+            <VolumeControl v-model:muted="muted" v-model:volume="volume" />
             <button
               class="hud__btn"
               type="button"
