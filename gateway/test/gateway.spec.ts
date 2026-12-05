@@ -4,6 +4,9 @@
  * Everything is synthetic: a fake `fetch` serves both the official Simshine API and the local
  * XP2P relay, so no credentials, network access or Android bridge are required.
  */
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -1776,5 +1779,53 @@ describe("SD-card playback & clip download", () => {
     expect(mkcolPaths.length).toBe(3);
     expect(putPath).toContain("/dav/baby-cam/");
     expect(uploadedBytes.equals(expectedCut)).toBe(true);
+  });
+
+  it("persists uniqueDevice and active sessions across gateway restarts when stateDir is set", async () => {
+    const stateDir = mkdtempSync(path.join(os.tmpdir(), "hmbb-state-test-"));
+    try {
+      const { world: world1, fetchFn: fetch1 } = createWorld();
+      const app1 = await buildApp({ fetchFn: fetch1, relayOrigin: "http://127.0.0.1:8788", stateDir });
+      const login1 = await app1.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { phone: PHONE, pwd: PASSWORD },
+      });
+      expect(login1.statusCode).toBe(200);
+      const cookie = login1.headers["set-cookie"] as string;
+      const sidCookie = cookie.split(";")[0]!;
+      const firstUniqueDevice = decodeEncrypted(upstreamCalls(world1, "/user/api/auth/v1/v2/login")[0]!.body).uniqueDevice;
+
+      // Rotate token on /api/devices before shutdown
+      world1.devices.tokenHeader = "rotated-token-v2";
+      const dev1 = await app1.inject({ method: "GET", url: "/api/devices", headers: { cookie: sidCookie } });
+      expect(dev1.statusCode).toBe(200);
+      await app1.close();
+
+      // Restart a fresh gateway instance pointing at the same stateDir
+      const { world: world2, fetchFn: fetch2 } = createWorld();
+      const app2 = await buildApp({ fetchFn: fetch2, relayOrigin: "http://127.0.0.1:8788", stateDir });
+
+      // Existing browser sid cookie works immediately without re-login and uses the rotated token
+      const me2 = await app2.inject({ method: "GET", url: "/api/auth/me", headers: { cookie: sidCookie } });
+      expect(me2.statusCode).toBe(200);
+      const dev2 = await app2.inject({ method: "GET", url: "/api/devices", headers: { cookie: sidCookie } });
+      expect(dev2.statusCode).toBe(200);
+      expect(upstreamCalls(world2, "/bind/bind/getDeviceByUserId")[0]!.headers.token).toBe("rotated-token-v2");
+
+      // A new login on the restarted gateway reuses the exact same uniqueDevice UUID
+      const login2 = await app2.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { phone: PHONE, pwd: PASSWORD },
+      });
+      expect(login2.statusCode).toBe(200);
+      const secondUniqueDevice = decodeEncrypted(upstreamCalls(world2, "/user/api/auth/v1/v2/login")[0]!.body).uniqueDevice;
+      expect(secondUniqueDevice).toBe(firstUniqueDevice);
+
+      await app2.close();
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

@@ -7,6 +7,7 @@
  */
 import { randomBytes } from "node:crypto";
 
+import type { PersistedSessionRecord } from "./state.js";
 import type { DeviceItem, PlaybackGrant, UpstreamCredentials } from "./types.js";
 
 /** Idle lifetime of a browser session. */
@@ -14,6 +15,9 @@ export const SESSION_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export interface SessionOptions {
   nowFn?: () => number;
+  createdAt?: number;
+  lastSeenAt?: number;
+  onTokenRotate?: () => void;
 }
 
 /** Creates an unguessable opaque session identifier. */
@@ -59,6 +63,7 @@ export class Session {
   readonly activeStreams = new Set<AbortController>();
 
   private readonly nowFn: () => number;
+  private readonly onTokenRotate?: () => void;
 
   constructor(
     credentials: UpstreamCredentials,
@@ -71,8 +76,9 @@ export class Session {
     this.displayName = credentials.displayName;
     this.uniqueDevice = credentials.uniqueDevice;
     this.nowFn = options.nowFn ?? Date.now;
-    this.createdAt = this.nowFn();
-    this.lastSeenAt = this.createdAt;
+    this.onTokenRotate = options.onTokenRotate;
+    this.createdAt = options.createdAt ?? this.nowFn();
+    this.lastSeenAt = options.lastSeenAt ?? this.createdAt;
   }
 
   get sid(): string {
@@ -107,6 +113,7 @@ export class Session {
     if (trimmed === this.token) return false;
     this.token = trimmed;
     this._tokenVersion += 1;
+    this.onTokenRotate?.();
     return true;
   }
 
@@ -314,16 +321,66 @@ export class SessionStore {
   private readonly sessions = new Map<string, Session>();
   private readonly nowFn: () => number;
   private readonly ttlMs: number;
+  private readonly onChange?: () => void;
 
-  constructor(options: { nowFn?: () => number; ttlMs?: number } = {}) {
+  constructor(options: { nowFn?: () => number; ttlMs?: number; onChange?: () => void } = {}) {
     this.nowFn = options.nowFn ?? Date.now;
     this.ttlMs = options.ttlMs ?? SESSION_TTL_MS;
+    this.onChange = options.onChange;
   }
 
   create(credentials: UpstreamCredentials): Session {
-    const session = new Session(credentials, { nowFn: this.nowFn });
+    const session = new Session(credentials, {
+      nowFn: this.nowFn,
+      onTokenRotate: () => this.onChange?.(),
+    });
     this.sessions.set(session.sid, session);
+    this.onChange?.();
     return session;
+  }
+
+  restore(records: readonly PersistedSessionRecord[]): number {
+    let restored = 0;
+    for (const r of records) {
+      const session = new Session(
+        {
+          token: r.token,
+          userId: r.userId,
+          phone: r.phone,
+          displayName: r.displayName,
+          uniqueDevice: r.uniqueDevice,
+        },
+        {
+          nowFn: this.nowFn,
+          createdAt: r.createdAt,
+          lastSeenAt: r.lastSeenAt,
+          onTokenRotate: () => this.onChange?.(),
+        },
+        r.sid,
+      );
+      if (session.isExpired(this.ttlMs)) continue;
+      this.sessions.set(session.sid, session);
+      restored += 1;
+    }
+    return restored;
+  }
+
+  exportRecords(): PersistedSessionRecord[] {
+    const out: PersistedSessionRecord[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.isDestroyed || s.isExpired(this.ttlMs)) continue;
+      out.push({
+        sid: s.sid,
+        token: s.token,
+        userId: s.userId,
+        phone: s.phone,
+        displayName: s.displayName,
+        uniqueDevice: s.uniqueDevice,
+        createdAt: s.createdAt,
+        lastSeenAt: s.lastSeenAt,
+      });
+    }
+    return out;
   }
 
   /** Returns a live session and refreshes its idle timer; drops (and aborts) expired ones. */
@@ -346,6 +403,7 @@ export class SessionStore {
     if (!session) return false;
     session.destroy();
     this.sessions.delete(sid);
+    this.onChange?.();
     return true;
   }
 

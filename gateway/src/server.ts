@@ -18,6 +18,12 @@ import {
 } from "./media.js";
 import { registerRoutes } from "./routes.js";
 import { SessionStore } from "./session.js";
+import {
+  defaultStateDir,
+  loadOrCreateUniqueDevice,
+  loadPersistedSessions,
+  savePersistedSessions,
+} from "./state.js";
 import { UpstreamClient } from "./upstream.js";
 import type { WebdavEnvDefaults } from "./webdav.js";
 
@@ -37,6 +43,8 @@ export interface BuildAppDeps {
   logger?: boolean;
   /** Optional WebDAV env defaults (injected in tests). */
   webdavEnv?: WebdavEnvDefaults;
+  /** Optional directory for persisting `uniqueDevice` and active sessions across restarts. */
+  stateDir?: string;
 }
 
 function webDistDirectory(): string {
@@ -55,8 +63,44 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
 
   await app.register(cookie);
 
-  const sessions = new SessionStore({ nowFn });
-  const upstream = new UpstreamClient({ fetchFn, nowFn, baseUrl: deps.upstreamOrigin });
+  const stateDir = deps.stateDir?.trim() || undefined;
+  let flushTimer: NodeJS.Timeout | undefined;
+  const flushSessions = (): void => {
+    if (!stateDir) return;
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+    }
+    try {
+      savePersistedSessions(stateDir, sessions.exportRecords());
+    } catch {
+      // keep gateway responsive if disk write fails
+    }
+  };
+  const scheduleFlush = (): void => {
+    if (!stateDir || flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      flushSessions();
+    }, 50);
+    flushTimer.unref?.();
+  };
+
+  const sessions = new SessionStore({ nowFn, onChange: scheduleFlush });
+  if (stateDir) {
+    sessions.restore(loadPersistedSessions(stateDir));
+  }
+  const uniqueDevice = stateDir ? loadOrCreateUniqueDevice(stateDir) : undefined;
+  const upstream = new UpstreamClient({
+    fetchFn,
+    nowFn,
+    baseUrl: deps.upstreamOrigin,
+    uniqueDevice,
+  });
+
+  app.addHook("onClose", async () => {
+    flushSessions();
+  });
 
   registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn, webdavEnv: deps.webdavEnv });
 
@@ -92,7 +136,7 @@ async function main(): Promise<void> {
   const port = Number.parseInt(process.env.PORT ?? String(DEFAULT_PORT), 10);
   const host = process.env.HOST ?? DEFAULT_HOST;
   const relayOrigin = process.env.RELAY_ORIGIN?.trim() || DEFAULT_RELAY_ORIGIN;
-  const app = await buildApp({ relayOrigin });
+  const app = await buildApp({ relayOrigin, stateDir: defaultStateDir() });
   await app.listen({ port: Number.isFinite(port) ? port : DEFAULT_PORT, host });
 }
 
