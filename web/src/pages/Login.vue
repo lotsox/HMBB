@@ -124,7 +124,7 @@ async function triggerSendSms(): Promise<void> {
     {
       captchaId: CAPTCHA_ID,
       product: "bind",
-      language: "zho",
+      language: "zh",
       hideSuccess: true,
       protocol: "https://",
     },

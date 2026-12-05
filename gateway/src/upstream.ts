@@ -196,15 +196,15 @@ export class UpstreamClient {
     const headers: Record<string, string> = {
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
+      // Matches `com/simshine/baselib/net/d.java:70-80` — sent unconditionally on every request
+      // (including pre-login endpoints like `user/sms/sendVerify`, which require `lang`/`appType`).
+      token: session ? session.token : "",
+      secret: session ? session.userId : "",
+      lang: "cn",
+      appType: "1",
+      ua: "0",
+      version: "3.4.2",
     };
-    if (session) {
-      headers.token = session.token;
-      headers.secret = session.userId;
-      headers.lang = "cn";
-      headers.appType = "1";
-      headers.ua = "0";
-      headers.version = "3.4.2";
-    }
 
     const data = postBody(serializeParams(params), mode, Math.floor(this.nowFn() / 1_000));
     const body = new URLSearchParams({ data }).toString();
@@ -328,10 +328,13 @@ export class UpstreamClient {
     if (response.status === 200 && isSuccessFlag(body.is_success)) {
       return { ok: true };
     }
+    const detail = pickString(body, "msg", "message") || "短信验证码发送失败，请重试";
+    const codeTag = body.is_success !== undefined ? ` (code=${String(body.is_success)})` : "";
+    console.warn(`[upstream] sendSmsVerify failed: HTTP ${response.status}`, JSON.stringify(body));
     return {
       ok: false,
       reason: "sms_send_failed",
-      message: pickString(body, "msg", "message") || "短信验证码发送失败，请重试",
+      message: `${detail}${codeTag}`,
     };
   }
 
