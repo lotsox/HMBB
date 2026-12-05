@@ -592,7 +592,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
         <p class="stage__caption">
           <Icon name="lock" :size="14" />
-          <span>视频流经本地网关（127.0.0.1:8787）转发；浏览器仅使用会话 Cookie，不接触任何设备凭据。</span>
+          <span>视频流经本地网关（127.0.0.1:19000）转发；浏览器仅使用会话 Cookie，不接触任何设备凭据。</span>
         </p>
       </section>
 

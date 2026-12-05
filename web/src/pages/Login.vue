@@ -135,7 +135,7 @@ async function submit(): Promise<void> {
 
         <p class="login__foot">
           <Icon name="shield" :size="14" />
-          登录凭据仅提交给本地网关（127.0.0.1:8787），浏览器不会保存任何令牌或密码。
+          登录凭据仅提交给本地网关（127.0.0.1:19000），浏览器不会保存任何令牌或密码。
         </p>
       </form>
     </section>

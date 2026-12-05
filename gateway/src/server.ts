@@ -3,7 +3,7 @@
  *
  * `buildApp()` is dependency-injectable so the whole HTTP surface can be unit-tested with a fake
  * upstream/relay `fetch`, a fake clock and a loopback relay origin. Running this file directly
- * listens on `127.0.0.1:8787` and, when a built web client exists, serves it from the same
+ * listens on `127.0.0.1:19000` and, when a built web client exists, serves it from the same
  * origin so the browser's HttpOnly `sid` cookie just works.
  */
 import { existsSync } from "node:fs";
@@ -20,7 +20,7 @@ import { registerRoutes } from "./routes.js";
 import { SessionStore } from "./session.js";
 import { UpstreamClient } from "./upstream.js";
 
-export const DEFAULT_PORT = 8787;
+export const DEFAULT_PORT = 19000;
 export const DEFAULT_HOST = "127.0.0.1";
 
 export interface BuildAppDeps {

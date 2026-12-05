@@ -79,7 +79,7 @@ async function request<T>(path: string, init: { method?: string; body?: string }
       },
     });
   } catch {
-    throw new ApiError(0, "network_error", "无法连接本地网关（127.0.0.1:8787），请确认网关服务已启动");
+    throw new ApiError(0, "network_error", "无法连接本地网关（127.0.0.1:19000），请确认网关服务已启动");
   }
 
   const body = await readBody(res);

@@ -4,7 +4,7 @@
 
 ## 目录结构
 
-- `gateway/`：本地网关（默认监听 `127.0.0.1:8787`）
+- `gateway/`：本地网关（默认监听 `127.0.0.1:19000`）
   - `src/crypto.ts`：复刻 `libImageDecrypt.so` 的 `postBody(params, mode)`（AES-128-CBC-PKCS7 + MD5 加盐签名 + 双层 Base64，支持 `mode=1` 登录与 `mode=2` 业务请求）
   - `src/commands.ts`：`baby2`/`baby3`/`baby4`（腾讯 XP2P 协议）摄像头控制指令与流地址构造器（PTZ 方向控制 `UYTKZ`、自动追踪 `PTZ_TRACK`、夜视/强制彩色 `FORCE_RGB`、哭声灵敏度 `CRY_DETECT_SENSE`、睡眠追踪 `SLEEP_TRACKING`、画面翻转 `UISPC`、LED、水印）
   - `src/upstream.ts`：官方接口 `https://hmbaby.simshine.cn/` 客户端（登录、`getDeviceByUserId` 白名单过滤、`getScP2pInfo`、`getTencentDeviceStatus`、响应头 `token` 自动轮换）
@@ -24,7 +24,7 @@ cd web && npm run build
 cd ../gateway && npm run dev
 ```
 
-浏览器打开 `http://127.0.0.1:8787` 即可使用（网关自动同源托管 `web/dist`）。
+浏览器打开 `http://127.0.0.1:19000` 即可使用（网关自动同源托管 `web/dist`）。
 
 ### 2. 开发模式（热重载）
 
@@ -38,7 +38,7 @@ cd gateway && npm run dev
 cd web && npm run dev
 ```
 
-打开 `http://127.0.0.1:5173`（Vite 自动代理 `/api` 与 `/live` 到 `127.0.0.1:8787`）。
+打开 `http://127.0.0.1:5173`（Vite 自动代理 `/api` 与 `/live` 到 `127.0.0.1:19000`）。
 如需无网关预览 UI，可用 `VITE_MOCK=1 npm run dev`。
 
 ## 验证与测试
