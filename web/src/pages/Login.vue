@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from "vue";
+import { onBeforeUnmount, ref, watch } from "vue";
 import { ApiError, describeError, IS_MOCK, login, sendSmsVerify } from "../api";
 import Icon from "../components/Icon.vue";
 import { navigate, routes } from "../router";
@@ -7,6 +7,11 @@ import { session } from "../store";
 import { SMS_VERIFICATION_MESSAGE } from "../types";
 
 const CAPTCHA_ID = "128cd93a6b8d582e3d066acbad4cf6e5";
+const CAPTCHA_INIT_TIMEOUT_MS = 15_000;
+const CAPTCHA_TIMEOUT_MESSAGE = "人机验证加载超时，请重试";
+const CAPTCHA_SCRIPT_MISSING_MESSAGE =
+  "人机验证脚本未加载，请刷新页面重试；若仍失败，请清理浏览器缓存后重新加载。";
+const CAPTCHA_RETRY_HINT = "请重试；若持续失败，请刷新页面以重新加载验证脚本。";
 
 interface AlicomCaptchaInstance {
   onReady(cb: () => void): AlicomCaptchaInstance;
@@ -45,7 +50,13 @@ const submitting = ref(false);
 const error = ref("");
 
 let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+let initTimer: ReturnType<typeof setTimeout> | null = null;
 let activeCaptcha: AlicomCaptchaInstance | null = null;
+
+/** Phone number the current SMS/captcha flow belongs to; used to reject stale callbacks. */
+let smsPhone = "";
+/** Monotonic attempt id: any callback from an older attempt is ignored. */
+let captchaAttemptId = 0;
 
 function stopCooldown(): void {
   if (cooldownTimer !== null) {
@@ -66,14 +77,93 @@ function startCooldown(seconds = 60): void {
   }, 1000);
 }
 
-onBeforeUnmount(() => {
-  stopCooldown();
-  try {
-    activeCaptcha?.destroy?.();
-  } catch {
-    // ignore
+function clearInitTimer(): void {
+  if (initTimer !== null) {
+    window.clearTimeout(initTimer);
+    initTimer = null;
   }
+}
+
+function destroyCaptcha(): void {
+  const instance = activeCaptcha;
   activeCaptcha = null;
+  try {
+    instance?.destroy?.();
+  } catch {
+    // ignore captcha teardown failures
+  }
+}
+
+/** Read the Alicom error shape (`{ code, msg, desc }`) without trusting its runtime type. */
+function readCaptchaError(err: unknown): { code: string; detail: string } {
+  let code = "";
+  let detail = "";
+
+  if (typeof err === "string") {
+    detail = err;
+    if (err.includes("60204")) code = "60204";
+  } else if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    for (const candidate of [obj.code, obj.errorCode, obj.error_code, obj.status]) {
+      if (typeof candidate === "string" || typeof candidate === "number") {
+        if (String(candidate).includes("60204")) {
+          code = "60204";
+          break;
+        }
+      }
+    }
+    for (const candidate of [obj.msg, obj.message]) {
+      if (typeof candidate === "string" && candidate && candidate !== "Network failure") {
+        detail = candidate;
+        break;
+      }
+    }
+    if (!detail && obj.desc && typeof obj.desc === "object") {
+      const desc = obj.desc as Record<string, unknown>;
+      if (typeof desc.detail === "string") detail = desc.detail;
+    }
+    if (!code && detail.includes("60204")) code = "60204";
+  }
+
+  return { code, detail };
+}
+
+function captchaErrorMessage(err: unknown): string {
+  const { code, detail } = readCaptchaError(err);
+  if (code === "60204") {
+    return `人机验证脚本加载失败（错误码 60204），${CAPTCHA_RETRY_HINT}`;
+  }
+  if (detail) {
+    return `人机验证加载失败：${detail}。${CAPTCHA_RETRY_HINT}`;
+  }
+  return `人机验证加载失败，${CAPTCHA_RETRY_HINT}`;
+}
+
+onBeforeUnmount(() => {
+  captchaAttemptId += 1;
+  clearInitTimer();
+  stopCooldown();
+  destroyCaptcha();
+});
+
+/**
+ * A different phone number invalidates everything tied to the old one: pending SMS state,
+ * cooldown, in-flight captcha attempt and any late callback from the previous attempt.
+ */
+watch(phone, value => {
+  const next = value.trim();
+  if (next === smsPhone) return;
+
+  smsPhone = "";
+  smsRequired.value = false;
+  smsCode.value = "";
+  stopCooldown();
+  smsCooldown.value = 0;
+  sendingSms.value = false;
+  infoMsg.value = "";
+  captchaAttemptId += 1;
+  clearInitTimer();
+  destroyCaptcha();
 });
 
 async function triggerSendSms(): Promise<void> {
@@ -86,6 +176,8 @@ async function triggerSendSms(): Promise<void> {
     error.value = "请输入 11 位手机号";
     return;
   }
+
+  smsPhone = trimmedPhone;
 
   if (IS_MOCK) {
     sendingSms.value = true;
@@ -108,65 +200,120 @@ async function triggerSendSms(): Promise<void> {
   }
 
   if (typeof window.initAlicom4 !== "function") {
-    error.value = "人机验证脚本未加载，请刷新页面重试";
+    captchaAttemptId += 1;
+    clearInitTimer();
+    destroyCaptcha();
+    sendingSms.value = false;
+    error.value = CAPTCHA_SCRIPT_MISSING_MESSAGE;
     return;
   }
 
+  const attempt = ++captchaAttemptId;
   sendingSms.value = true;
-  try {
-    activeCaptcha?.destroy?.();
-  } catch {
-    // ignore
-  }
-  activeCaptcha = null;
+  clearInitTimer();
+  destroyCaptcha();
 
-  window.initAlicom4(
-    {
-      captchaId: CAPTCHA_ID,
-      product: "bind",
-      language: "zh",
-      hideSuccess: true,
-      protocol: "https://",
-    },
-    (captchaObj) => {
-      activeCaptcha = captchaObj;
-      captchaObj
-        .onReady(() => {
-          captchaObj.showCaptcha();
-        })
-        .onSuccess(async () => {
-          const validate = captchaObj.getValidate();
-          if (!validate || !validate.lot_number || !validate.captcha_output || !validate.pass_token || !validate.gen_time) {
-            error.value = "人机验证返回参数不完整，请重试";
-            sendingSms.value = false;
-            return;
-          }
+  initTimer = window.setTimeout(() => {
+    initTimer = null;
+    if (attempt !== captchaAttemptId) return;
+    captchaAttemptId += 1;
+    destroyCaptcha();
+    sendingSms.value = false;
+    error.value = CAPTCHA_TIMEOUT_MESSAGE;
+  }, CAPTCHA_INIT_TIMEOUT_MS);
+
+  const handleInitError = (err: unknown): void => {
+    if (attempt !== captchaAttemptId) return;
+    captchaAttemptId += 1;
+    clearInitTimer();
+    destroyCaptcha();
+    sendingSms.value = false;
+    error.value = captchaErrorMessage(err);
+  };
+
+  try {
+    window.initAlicom4(
+      {
+        captchaId: CAPTCHA_ID,
+        product: "bind",
+        language: "zh",
+        hideSuccess: true,
+        protocol: "https://",
+        // ct4.js reports init/network failures (notably 60204) through `config.onError`;
+        // without this it throws from an async script callback and leaves the button locked.
+        onError: handleInitError,
+      },
+      captchaObj => {
+        if (attempt !== captchaAttemptId) {
           try {
-            await sendSmsVerify(trimmedPhone, {
-              captchaId: validate.captcha_id || CAPTCHA_ID,
-              lotNumber: validate.lot_number,
-              captchaOutput: validate.captcha_output,
-              passToken: validate.pass_token,
-              genTime: validate.gen_time,
-            });
-            infoMsg.value = "短信验证码已发送，请查收手机短信并输入验证码。";
-            startCooldown(60);
-          } catch (err) {
-            error.value = describeError(err);
-          } finally {
-            sendingSms.value = false;
+            captchaObj.destroy?.();
+          } catch {
+            // ignore stale instance teardown failures
           }
-        })
-        .onClose(() => {
-          sendingSms.value = false;
-        })
-        .onError((err) => {
-          const detail = err && typeof err === "object" && "msg" in err ? String((err as { msg: unknown }).msg) : "";
-          error.value = detail ? `人机验证失败：${detail}` : "人机验证加载失败，请重试";
-          sendingSms.value = false;
-        });
-    },
-  );
+          return;
+        }
+
+        activeCaptcha = captchaObj;
+        captchaObj
+          .onReady(() => {
+            if (attempt !== captchaAttemptId) return;
+            clearInitTimer();
+            try {
+              captchaObj.showCaptcha();
+            } catch (err) {
+              handleInitError(err);
+            }
+          })
+          .onSuccess(async () => {
+            if (attempt !== captchaAttemptId) return;
+            clearInitTimer();
+            const validate = captchaObj.getValidate();
+            if (
+              !validate ||
+              !validate.lot_number ||
+              !validate.captcha_output ||
+              !validate.pass_token ||
+              !validate.gen_time
+            ) {
+              captchaAttemptId += 1;
+              destroyCaptcha();
+              sendingSms.value = false;
+              error.value = "人机验证返回参数不完整，请重试";
+              return;
+            }
+            try {
+              await sendSmsVerify(trimmedPhone, {
+                captchaId: validate.captcha_id || CAPTCHA_ID,
+                lotNumber: validate.lot_number,
+                captchaOutput: validate.captcha_output,
+                passToken: validate.pass_token,
+                genTime: validate.gen_time,
+              });
+              if (attempt !== captchaAttemptId) return;
+              infoMsg.value = "短信验证码已发送，请查收手机短信并输入验证码。";
+              startCooldown(60);
+            } catch (err) {
+              if (attempt !== captchaAttemptId) return;
+              error.value = describeError(err);
+            } finally {
+              if (attempt === captchaAttemptId) sendingSms.value = false;
+            }
+          })
+          .onClose(() => {
+            if (attempt !== captchaAttemptId) return;
+            clearInitTimer();
+            sendingSms.value = false;
+          })
+          .onError(err => {
+            // Second layer: instance errors after a successful init.
+            handleInitError(err);
+          });
+      },
+    );
+  } catch (err) {
+    // Third layer: synchronous exceptions thrown by initAlicom4 itself.
+    handleInitError(err);
+  }
 }
 
 async function submit(): Promise<void> {
@@ -198,6 +345,7 @@ async function submit(): Promise<void> {
     navigate(routes.devices);
   } catch (err) {
     if (err instanceof ApiError && err.reason === "sms_verification_required") {
+      smsPhone = trimmedPhone;
       smsRequired.value = true;
       infoMsg.value = SMS_VERIFICATION_MESSAGE;
     } else {

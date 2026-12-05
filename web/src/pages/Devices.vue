@@ -5,14 +5,40 @@ import Icon from "../components/Icon.vue";
 import { useToasts } from "../composables/useToast";
 import { navigate, routes } from "../router";
 import { clearSession, devices, devicesError, devicesState, loadDevices, session } from "../store";
-import { PROTOCOL_LABEL } from "../types";
+import { PROTOCOL_LABEL, type DeviceItem, type OnlineStatus } from "../types";
 
 const toast = useToasts();
 
 const refreshing = ref(false);
 const loggingOut = ref(false);
 
-const onlineCount = computed(() => devices.value.filter(d => d.online).length);
+/** Gateway `onlineStatus` wins; TUTK devices without it must not be mislabelled offline. */
+function deviceStatus(device: DeviceItem): OnlineStatus {
+  return device.onlineStatus ?? (device.protocol === "tutk" ? "unknown" : device.online ? "online" : "offline");
+}
+
+function statusLabel(device: DeviceItem): string {
+  const status = deviceStatus(device);
+  if (status === "online") return "在线";
+  if (status === "offline") return "离线";
+  return "状态未知";
+}
+
+function statusBadgeClass(device: DeviceItem): string {
+  const status = deviceStatus(device);
+  if (status === "online") return "badge--success";
+  if (status === "offline") return "badge--muted";
+  return "badge--warning";
+}
+
+function statusDotClass(device: DeviceItem): string {
+  const status = deviceStatus(device);
+  if (status === "online") return "dot--on";
+  if (status === "unknown") return "dot--unknown";
+  return "";
+}
+
+const onlineCount = computed(() => devices.value.filter(device => deviceStatus(device) === "online").length);
 const displayName = computed(() => session.value?.displayName?.trim() || "用户");
 const initial = computed(() => displayName.value.slice(0, 1).toUpperCase());
 const greeting = computed(() => {
@@ -149,7 +175,7 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
           v-for="d in devices"
           :key="d.deviceId"
           class="card device"
-          :class="{ 'is-offline': !d.online }"
+          :class="{ 'is-offline': deviceStatus(d) === 'offline' }"
         >
           <div class="device__top">
             <span class="device__icon"><Icon name="video" :size="22" /></span>
@@ -159,9 +185,9 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
                 {{ d.deviceType || "未知型号" }}<template v-if="d.productId"> · {{ d.productId }}</template>
               </span>
             </div>
-            <span class="badge" :class="d.online ? 'badge--success' : 'badge--muted'">
-              <span class="dot" :class="{ 'dot--on': d.online }" />
-              {{ d.online ? "在线" : "离线" }}
+            <span class="badge" :class="statusBadgeClass(d)">
+              <span class="dot" :class="statusDotClass(d)" />
+              {{ statusLabel(d) }}
             </span>
           </div>
 
@@ -197,17 +223,17 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
 
           <p v-if="d.protocol === 'tutk'" class="device__hint">
             <Icon name="info" :size="14" />
-            <span>该设备为旧版 TUTK 协议，网页版暂不支持直播</span>
+            <span>TUTK 旧版协议 · 暂不支持网页直播</span>
           </p>
 
           <button
             class="btn btn--primary btn--block"
             type="button"
-            :disabled="!d.online"
+            :disabled="deviceStatus(d) === 'offline'"
             @click="navigate(routes.live(d.deviceId))"
           >
             <Icon name="play" :size="16" />
-            <span>{{ d.online ? "观看直播" : "设备离线" }}</span>
+            <span>{{ deviceStatus(d) === "offline" ? "设备离线" : "观看直播" }}</span>
           </button>
         </article>
       </div>
@@ -369,6 +395,11 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
   color: #fde68a;
   font-size: 13px;
   line-height: 1.4;
+}
+
+.dot--unknown {
+  background: var(--warning);
+  box-shadow: 0 0 0 3px var(--warning-soft);
 }
 
 .device .btn--block {

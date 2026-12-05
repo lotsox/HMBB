@@ -85,6 +85,8 @@ async function request<T>(path: string, init: { method?: string; body?: string }
 
   const body = await readBody(res);
   if (!res.ok || body?.ok === false) {
+    // Only an expired/invalid session logs the user out. In particular `409 retry_required`
+    // is a recoverable flow signal and must never clear the session.
     if (res.status === 401) unauthorizedHandler?.();
     const reason = typeof body?.reason === "string" && body.reason ? body.reason : `http_${res.status}`;
     const message = typeof body?.message === "string" && body.message ? body.message : undefined;
@@ -156,18 +158,22 @@ export const MOCK_DEVICES: readonly DeviceItem[] = [
     deviceName: "婴儿房",
     p2pDeviceName: "BABY4-7F3A21",
     online: true,
+    onlineStatus: "online",
     deviceType: "baby4",
     productId: "SIMSHINE_BABY4",
     protocol: "tencent",
+    canControl: true,
   },
   {
     deviceId: "HMBB-B3-2C91D0",
     deviceName: "客厅",
     p2pDeviceName: "TUTK-2C91D0",
     online: true,
+    onlineStatus: "unknown",
     deviceType: "baby3",
     productId: "SIMSHINE_BABY3",
     protocol: "tutk",
+    canControl: true,
   },
 ];
 

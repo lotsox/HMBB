@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import flvjs from "flv.js";
 import { ApiError, describeError, getLiveStream, IS_MOCK, sendCommand } from "../api";
 import Icon from "../components/Icon.vue";
@@ -12,6 +12,7 @@ import { devicesState, findDevice, loadDevices } from "../store";
 import {
   PROTOCOL_LABEL,
   QUALITY_OPTIONS,
+  qualityOptionsForDevice,
   type CameraCommand,
   type CryLevel,
   type FlipAxis,
@@ -32,12 +33,9 @@ const device = computed(() => findDevice(props.deviceId));
 const deviceName = computed(() => device.value?.deviceName || "摄像头");
 const isOnline = computed(() => device.value?.online ?? true);
 const protocolLabel = computed(() => (device.value ? PROTOCOL_LABEL[device.value.protocol] : ""));
-
-onMounted(() => {
-  if (devicesState.value !== "ready" && devicesState.value !== "loading") {
-    void loadDevices().catch(() => undefined);
-  }
-});
+/** Older gateways omit `canControl`; only an explicit `false` blocks the control panel. */
+const canControl = computed(() => device.value?.canControl !== false);
+const READONLY_MESSAGE = "当前为只读共享设备，无法远程控制";
 
 /* ------------------------------------------------------------------ */
 /* Player                                                               */
@@ -45,13 +43,22 @@ onMounted(() => {
 
 type View = "connecting" | "playing" | "paused" | "disconnected" | "error" | "unsupported";
 
+const RELAY_UNAVAILABLE_MESSAGE =
+  "本地视频中继未启动或不可达（默认 127.0.0.1:8788），请先启动 Android XP2P 中继后再试";
+
 const quality = ref<LiveQuality>("high");
+const qualityOptions = computed(() => qualityOptionsForDevice(device.value?.deviceType ?? ""));
 const qualityLabel = computed(
-  () => QUALITY_OPTIONS.find(o => o.value === quality.value)?.label ?? quality.value,
+  () =>
+    qualityOptions.value.find(o => o.value === quality.value)?.label ??
+    QUALITY_OPTIONS.find(o => o.value === quality.value)?.label ??
+    quality.value,
 );
 
 const view = ref<View>("connecting");
 const errorMessage = ref("");
+const disconnectTitle = ref("视频流已断开");
+const disconnectMessage = ref("请检查网络或设备状态后重新连接");
 const buffering = ref(false);
 const resolution = ref("");
 const muted = ref(true);
@@ -59,7 +66,6 @@ const videoEl = ref<HTMLVideoElement | null>(null);
 
 let player: flvjs.Player | null = null;
 let connectSeq = 0;
-let expiryTimer: number | undefined;
 let clockTimer: number | undefined;
 
 const clock = ref(formatClock(new Date()));
@@ -68,9 +74,6 @@ function formatClock(d: Date): string {
 }
 
 function teardownPlayer(): void {
-  window.clearTimeout(expiryTimer);
-  expiryTimer = undefined;
-
   const p = player;
   player = null;
   if (p) {
@@ -120,18 +123,24 @@ function isAutoplayBlocked(err: unknown): boolean {
   return err instanceof Error && (err.name === "NotAllowedError" || err.name === "SecurityError");
 }
 
-function scheduleExpiry(expiresIn: number, seq: number): void {
-  window.clearTimeout(expiryTimer);
-  if (!Number.isFinite(expiresIn) || expiresIn <= 30) return;
-  const waitMs = (expiresIn - 10) * 1000;
-  expiryTimer = window.setTimeout(() => {
-    if (seq !== connectSeq) return;
-    toast.info("直播链接即将到期，正在自动续期…");
-    void connect();
-  }, waitMs);
+interface FlvErrorInfo {
+  code?: number;
+  statusCode?: number;
+  msg?: string;
 }
 
-function attachPlayer(url: string, expiresIn: number, seq: number): void {
+/**
+ * flv.js surfaces loader failures as `(errorType, detail, info)`. A 502 from the gateway
+ * `/live/` route means the Android relay is down, not a generic transient stream drop.
+ */
+function isRelayUnavailable(errType: string, info?: FlvErrorInfo): boolean {
+  const status = Number(info?.statusCode ?? info?.code);
+  if (status === 502) return true;
+  if (errType !== flvjs.ErrorTypes.NETWORK_ERROR) return false;
+  return status === -1 || status === 19 || status === 0 || /network error/i.test(info?.msg ?? "");
+}
+
+function attachPlayer(url: string, seq: number): void {
   const video = videoEl.value;
   if (!video) {
     view.value = "error";
@@ -142,15 +151,22 @@ function attachPlayer(url: string, expiresIn: number, seq: number): void {
   const p = flvjs.createPlayer({ type: "flv", url, isLive: true });
   player = p;
 
-  const fail = (): void => {
+  const fail = (relayUnavailable = false): void => {
     if (seq !== connectSeq) return;
     teardownPlayer();
+    if (relayUnavailable) {
+      disconnectTitle.value = "本地视频中继不可达";
+      disconnectMessage.value = RELAY_UNAVAILABLE_MESSAGE;
+    } else {
+      disconnectTitle.value = "视频流已断开";
+      disconnectMessage.value = "请检查网络或设备状态后重新连接";
+    }
     view.value = "disconnected";
   };
 
-  p.on(flvjs.Events.ERROR, (errType: string, errDetail: string) => {
-    console.warn("[flv] 播放错误:", errType, errDetail);
-    fail();
+  p.on(flvjs.Events.ERROR, (errType: string, errDetail: string, info?: FlvErrorInfo) => {
+    console.warn("[flv] 播放错误:", errType, errDetail, info);
+    fail(isRelayUnavailable(errType, info));
   });
   p.on(flvjs.Events.LOADING_COMPLETE, () => {
     console.info("[flv] 直播流已结束");
@@ -168,7 +184,6 @@ function attachPlayer(url: string, expiresIn: number, seq: number): void {
     if (seq !== connectSeq) return;
     if (isAutoplayBlocked(err)) view.value = "paused";
   });
-  scheduleExpiry(expiresIn, seq);
 }
 
 /** Fetch a fresh stream URL and (re)start the player. Never auto-retries on failure. */
@@ -177,6 +192,8 @@ async function connect(): Promise<void> {
   teardownPlayer();
   view.value = "connecting";
   errorMessage.value = "";
+  disconnectTitle.value = "视频流已断开";
+  disconnectMessage.value = "请检查网络或设备状态后重新连接";
 
   try {
     const res = await getLiveStream(props.deviceId, quality.value);
@@ -189,7 +206,6 @@ async function connect(): Promise<void> {
 
     if (IS_MOCK) {
       view.value = "playing";
-      scheduleExpiry(res.expiresIn, seq);
       return;
     }
 
@@ -199,7 +215,7 @@ async function connect(): Promise<void> {
       return;
     }
 
-    attachPlayer(res.streamUrl, res.expiresIn, seq);
+    attachPlayer(res.streamUrl, seq);
   } catch (err) {
     if (seq !== connectSeq) return;
     view.value = "error";
@@ -207,8 +223,20 @@ async function connect(): Promise<void> {
   }
 }
 
+/** Quality/reconnect actions also wait for cold-session metadata before requesting a grant. */
+async function connectWhenReady(): Promise<void> {
+  if (devicesState.value !== "ready") {
+    try {
+      await loadDevices();
+    } catch {
+      // `connect()` will surface the gateway error.
+    }
+  }
+  await connect();
+}
+
 function reconnect(): void {
-  void connect();
+  void connectWhenReady();
 }
 
 function resumePlayback(): void {
@@ -247,14 +275,54 @@ watch(muted, value => {
   if (video) video.muted = value;
 });
 
+let suppressQualityConnect = false;
+let prepareSeq = 0;
+
+/** Keep the selected quality valid for the current model (e.g. baby2 has no 4K option). */
+async function applyDeviceQuality(): Promise<void> {
+  if (qualityOptions.value.some(option => option.value === quality.value)) return;
+  suppressQualityConnect = true;
+  quality.value = "high";
+  await nextTick();
+  suppressQualityConnect = false;
+}
+
+/**
+ * Cold-session guard: load the device list before requesting a live grant so `deviceType`,
+ * `canControl`, `protocol` and `onlineStatus` are all available to the player and controls.
+ */
+async function prepareAndConnect(): Promise<void> {
+  const prep = ++prepareSeq;
+  connectSeq++;
+  teardownPlayer();
+  view.value = "connecting";
+  errorMessage.value = "";
+  resetControls();
+
+  if (devicesState.value !== "ready") {
+    try {
+      await loadDevices();
+    } catch {
+      // `connect()` will surface the corresponding gateway error in the stage overlay.
+    }
+  }
+  if (prep !== prepareSeq) return;
+
+  await applyDeviceQuality();
+  if (prep !== prepareSeq) return;
+
+  await connect();
+}
+
 watch(quality, () => {
-  void connect();
+  if (suppressQualityConnect) return;
+  void connectWhenReady();
 });
 
 watch(
   () => props.deviceId,
   () => {
-    void connect();
+    void prepareAndConnect();
   },
 );
 
@@ -262,10 +330,11 @@ onMounted(() => {
   clockTimer = window.setInterval(() => {
     clock.value = formatClock(new Date());
   }, 1000);
-  void connect();
+  void prepareAndConnect();
 });
 
 onBeforeUnmount(() => {
+  prepareSeq++;
   connectSeq++;
   window.clearInterval(clockTimer);
   teardownPlayer();
@@ -297,10 +366,6 @@ const PTZ_ICON: Record<PtzDirection, IconName> = {
   RIGHT: "chevron-right",
 };
 
-const NIGHT_OPTIONS: ReadonlyArray<SegmentOption<string>> = [
-  { value: "color", label: "彩色", icon: "sun" },
-  { value: "ir", label: "红外", icon: "moon" },
-];
 const TRACK_OPTIONS: ReadonlyArray<SegmentOption<TrackMode>> = [
   { value: 0, label: "关闭" },
   { value: 1, label: "人物" },
@@ -312,9 +377,36 @@ const CRY_OPTIONS: ReadonlyArray<SegmentOption<CryLevel>> = [
   { value: 2, label: "高" },
 ];
 
-function reportResult(res: { relayed: boolean; message?: string }, successText: string): void {
-  if (res.relayed) toast.success(successText);
-  else toast.warning(res.message || "指令已接收，但设备尚未确认执行");
+/** Drop every optimistic control value so another camera's state never leaks across devices. */
+function resetControls(): void {
+  controls.forceIr = false;
+  controls.trackMode = 0;
+  controls.cryLevel = 1;
+  controls.sleepTracking = false;
+  controls.flipH = false;
+  controls.flipV = false;
+  controls.led = true;
+  controls.watermark = true;
+  activeDir.value = null;
+  for (const key of Object.keys(busy)) delete busy[key];
+}
+
+function ensureControllable(): boolean {
+  if (canControl.value) return true;
+  toast.warning(READONLY_MESSAGE);
+  return false;
+}
+
+function reportResult(res: { relayed: boolean; confirmed?: boolean; message?: string }, successText: string): void {
+  if (res.confirmed === true) {
+    toast.success(successText);
+    return;
+  }
+  if (res.confirmed === false || res.relayed) {
+    toast.info("指令已转发至本地中继（待设备确认）");
+    return;
+  }
+  toast.warning(res.message || "指令已接收，但设备尚未确认执行");
 }
 
 /**
@@ -328,6 +420,7 @@ async function runControl(
   revert: () => void,
   successText: string,
 ): Promise<void> {
+  if (!ensureControllable()) return;
   if (busy[key]) return;
   busy[key] = true;
   apply();
@@ -342,10 +435,20 @@ async function runControl(
   }
 }
 
-const nightMode = computed<string>({
-  get: () => (controls.forceIr ? "ir" : "color"),
-  set: value => setForceIr(value === "ir"),
+/**
+ * FORCE_RGB protocol mapping (must stay identical to `gateway/src/commands.ts`):
+ *   forceIr === false -> `FORCE_RGB,0` (强制彩色开启)
+ *   forceIr === true  -> `FORCE_RGB,1` (关闭强制彩色, 设备自动切换)
+ * The Switch shows the user-facing "强制彩色" state while `forceIr` keeps its exact API value.
+ */
+const forceColor = computed<boolean>({
+  get: () => !controls.forceIr,
+  set: enabled => setForceColor(enabled),
 });
+
+function setForceColor(enabled: boolean): void {
+  setForceIr(!enabled);
+}
 
 function setForceIr(ir: boolean): void {
   const prev = controls.forceIr;
@@ -358,7 +461,7 @@ function setForceIr(ir: boolean): void {
     () => {
       controls.forceIr = prev;
     },
-    ir ? "夜视模式：红外" : "夜视模式：彩色",
+    ir ? "强制彩色已关闭（自动切换）" : "强制彩色已开启",
   );
 }
 
@@ -467,6 +570,7 @@ function setWatermark(enabled: boolean): void {
 }
 
 async function movePtz(direction: PtzDirection): Promise<void> {
+  if (!ensureControllable()) return;
   if (activeDir.value) return;
   activeDir.value = direction;
   try {
@@ -502,7 +606,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
       <div class="topbar__spacer" />
 
-      <SegmentedControl v-model="quality" :options="QUALITY_OPTIONS" aria-label="清晰度" class="live__quality" />
+      <SegmentedControl v-model="quality" :options="qualityOptions" aria-label="清晰度" class="live__quality" />
     </header>
 
     <main class="live__layout">
@@ -553,8 +657,8 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
           <div v-else-if="view === 'disconnected'" class="stage__overlay stage__overlay--warn">
             <Icon name="video-off" :size="40" />
-            <h2>视频流已断开</h2>
-            <p class="stage__msg">请检查网络或设备状态后重新连接</p>
+            <h2>{{ disconnectTitle }}</h2>
+            <p class="stage__msg">{{ disconnectMessage }}</p>
             <button class="btn btn--primary" type="button" @click="reconnect">
               <Icon name="refresh" :size="16" />
               <span>重新连接</span>
@@ -601,10 +705,16 @@ async function movePtz(direction: PtzDirection): Promise<void> {
         <div class="panel__head">
           <h2>摄像头控制</h2>
           <span class="panel__sub">
-            <template v-if="!isOnline">设备当前离线，指令可能无法送达</template>
+            <template v-if="!canControl">只读共享设备</template>
+            <template v-else-if="!isOnline">设备当前离线，指令可能无法送达</template>
             <template v-else>指令经本地网关转发至设备</template>
           </span>
         </div>
+
+        <p v-if="!canControl" class="panel__readonly">
+          <Icon name="lock" :size="16" />
+          <span>{{ READONLY_MESSAGE }}</span>
+        </p>
 
         <section class="ctl">
           <h3 class="ctl__title"><Icon name="scan" :size="16" />云台控制</h3>
@@ -614,7 +724,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               type="button"
               class="dpad__btn"
               :class="{ 'is-active': activeDir === 'UP' }"
-              :disabled="activeDir !== null"
+              :disabled="activeDir !== null || !canControl"
               aria-label="云台向上"
               @click="movePtz('UP')"
             >
@@ -625,7 +735,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               type="button"
               class="dpad__btn"
               :class="{ 'is-active': activeDir === 'LEFT' }"
-              :disabled="activeDir !== null"
+              :disabled="activeDir !== null || !canControl"
               aria-label="云台向左"
               @click="movePtz('LEFT')"
             >
@@ -636,7 +746,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               type="button"
               class="dpad__btn"
               :class="{ 'is-active': activeDir === 'RIGHT' }"
-              :disabled="activeDir !== null"
+              :disabled="activeDir !== null || !canControl"
               aria-label="云台向右"
               @click="movePtz('RIGHT')"
             >
@@ -647,7 +757,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               type="button"
               class="dpad__btn"
               :class="{ 'is-active': activeDir === 'DOWN' }"
-              :disabled="activeDir !== null"
+              :disabled="activeDir !== null || !canControl"
               aria-label="云台向下"
               @click="movePtz('DOWN')"
             >
@@ -662,10 +772,16 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
           <div class="ctl__row">
             <div class="ctl__text">
-              <span class="ctl__label">夜视模式</span>
-              <span class="ctl__desc">彩色优先，或强制切换红外夜视</span>
+              <span class="ctl__label">强制彩色</span>
+              <span class="ctl__desc">开启后强制彩色画面；关闭后由设备自动切换（FORCE_RGB）</span>
             </div>
-            <SegmentedControl v-model="nightMode" :options="NIGHT_OPTIONS" :disabled="busy.night" size="sm" aria-label="夜视模式" />
+            <Switch
+              :model-value="forceColor"
+              :busy="busy.night"
+              :disabled="!canControl"
+              label="强制彩色"
+              @update:model-value="setForceColor"
+            />
           </div>
 
           <div class="ctl__row">
@@ -673,7 +789,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">自动追踪</span>
               <span class="ctl__desc">镜头跟随人物或宝宝移动</span>
             </div>
-            <SegmentedControl v-model="trackMode" :options="TRACK_OPTIONS" :disabled="busy.track" size="sm" aria-label="自动追踪" />
+            <SegmentedControl v-model="trackMode" :options="TRACK_OPTIONS" :disabled="busy.track || !canControl" size="sm" aria-label="自动追踪" />
           </div>
 
           <div class="ctl__row">
@@ -681,7 +797,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">哭声灵敏度</span>
               <span class="ctl__desc">检测到哭声时向手机推送提醒</span>
             </div>
-            <SegmentedControl v-model="cryLevel" :options="CRY_OPTIONS" :disabled="busy.cry" size="sm" aria-label="哭声灵敏度" />
+            <SegmentedControl v-model="cryLevel" :options="CRY_OPTIONS" :disabled="busy.cry || !canControl" size="sm" aria-label="哭声灵敏度" />
           </div>
 
           <div class="ctl__row">
@@ -689,7 +805,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">睡眠监测</span>
               <span class="ctl__desc">检测宝宝入睡与醒来，生成睡眠报告</span>
             </div>
-            <Switch :model-value="controls.sleepTracking" :busy="busy.sleep" label="睡眠监测" @update:model-value="setSleepTracking" />
+            <Switch :model-value="controls.sleepTracking" :busy="busy.sleep" :disabled="!canControl" label="睡眠监测" @update:model-value="setSleepTracking" />
           </div>
 
           <div class="ctl__row">
@@ -697,7 +813,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">画面水印</span>
               <span class="ctl__desc">在画面角落显示时间水印</span>
             </div>
-            <Switch :model-value="controls.watermark" :busy="busy.watermark" label="画面水印" @update:model-value="setWatermark" />
+            <Switch :model-value="controls.watermark" :busy="busy.watermark" :disabled="!canControl" label="画面水印" @update:model-value="setWatermark" />
           </div>
         </section>
 
@@ -709,7 +825,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">水平翻转</span>
               <span class="ctl__desc">左右镜像画面，适合吊装</span>
             </div>
-            <Switch :model-value="controls.flipH" :busy="busy.flipH" label="水平翻转" @update:model-value="v => setFlip('horizontal', v)" />
+            <Switch :model-value="controls.flipH" :busy="busy.flipH" :disabled="!canControl" label="水平翻转" @update:model-value="v => setFlip('horizontal', v)" />
           </div>
 
           <div class="ctl__row">
@@ -717,7 +833,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">垂直翻转</span>
               <span class="ctl__desc">上下颠倒画面，适合吊装</span>
             </div>
-            <Switch :model-value="controls.flipV" :busy="busy.flipV" label="垂直翻转" @update:model-value="v => setFlip('vertical', v)" />
+            <Switch :model-value="controls.flipV" :busy="busy.flipV" :disabled="!canControl" label="垂直翻转" @update:model-value="v => setFlip('vertical', v)" />
           </div>
 
           <div class="ctl__row">
@@ -725,7 +841,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               <span class="ctl__label">指示灯</span>
               <span class="ctl__desc">设备前面的状态指示灯</span>
             </div>
-            <Switch :model-value="controls.led" :busy="busy.led" label="指示灯" @update:model-value="setLed" />
+            <Switch :model-value="controls.led" :busy="busy.led" :disabled="!canControl" label="指示灯" @update:model-value="setLed" />
           </div>
         </section>
       </aside>
@@ -1011,6 +1127,24 @@ async function movePtz(direction: PtzDirection): Promise<void> {
   margin-top: 2px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+.panel__readonly {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  color: var(--warning);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.panel__readonly .icon {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .ctl {

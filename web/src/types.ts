@@ -6,17 +6,21 @@ import type { IconName } from "./icons";
 
 export type Protocol = "tencent" | "tutk" | "unknown";
 
+export type OnlineStatus = "online" | "offline" | "unknown";
+
 export interface DeviceItem {
   deviceId: string;
   deviceName: string;
   p2pDeviceName: string;
   online: boolean;
+  onlineStatus?: OnlineStatus;
   deviceType: string;
   productId: string;
   protocol: Protocol;
+  canControl?: boolean;
 }
 
-export type LiveQuality = "super2k" | "super4k" | "high" | "standard";
+export type LiveQuality = "super2k" | "super3k" | "super4k" | "high" | "standard";
 
 export type PtzDirection = "UP" | "DOWN" | "LEFT" | "RIGHT";
 export type TrackMode = 0 | 1 | 2;
@@ -53,6 +57,8 @@ export type LiveResponse = LiveTencentResponse | LiveTutkResponse;
 export interface CommandOkResponse {
   ok: true;
   relayed: boolean;
+  /** `false` means the gateway only queued the command on the local relay. */
+  confirmed?: boolean;
   message?: string;
 }
 
@@ -72,10 +78,33 @@ export interface SegmentOption<T> {
 
 export const QUALITY_OPTIONS: ReadonlyArray<SegmentOption<LiveQuality>> = [
   { value: "super2k", label: "2K 超清" },
+  { value: "super3k", label: "3K 超清" },
   { value: "super4k", label: "4K 超清" },
   { value: "high", label: "高清" },
   { value: "standard", label: "标清" },
 ];
+
+/**
+ * Pick the quality menu that matches the camera model. baby2/30 only supports 2K,
+ * baby3/33 is a 3K device and baby4/37 is 4K; every model also supports 高清/标清.
+ * Unknown models keep the full list so the selector is never empty.
+ */
+export function qualityOptionsForDevice(deviceType: string): ReadonlyArray<SegmentOption<LiveQuality>> {
+  const type = (deviceType || "").trim().toLowerCase();
+  let superQuality: LiveQuality | null = null;
+
+  if (type === "30" || type.startsWith("baby2")) superQuality = "super2k";
+  else if (type === "33" || type.startsWith("baby3")) superQuality = "super3k";
+  else if (type === "37" || type.startsWith("baby4")) superQuality = "super4k";
+
+  if (!superQuality) return QUALITY_OPTIONS;
+
+  const superOption = QUALITY_OPTIONS.find(option => option.value === superQuality);
+  const fallbackOptions = QUALITY_OPTIONS.filter(
+    option => option.value === "high" || option.value === "standard",
+  );
+  return superOption ? [superOption, ...fallbackOptions] : QUALITY_OPTIONS;
+}
 
 export const PROTOCOL_LABEL: Record<Protocol, string> = {
   tencent: "腾讯云协议",
