@@ -1,0 +1,911 @@
+/**
+ * Gateway HTTP-surface tests.
+ *
+ * Everything is synthetic: a fake `fetch` serves both the official Simshine API and the local
+ * XP2P relay, so no credentials, network access or Android bridge are required.
+ */
+import type { FastifyInstance } from "fastify";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { buildXp2pCmdPayload, type CameraCommand } from "../src/commands.js";
+import { decryptPostBodyForTest } from "../src/crypto.js";
+import { buildApp, type BuildAppDeps } from "../src/server.js";
+
+/* ------------------------------------------------------------------ */
+/* Fixtures / fake upstream + relay                                    */
+/* ------------------------------------------------------------------ */
+
+const PHONE = "13800138000";
+const PASSWORD = "s3cret-pass";
+const USER_ID = 90123;
+const INITIAL_TOKEN = "token-initial";
+
+interface RecordedCall {
+  url: URL;
+  method: string;
+  headers: Record<string, string>;
+  body: string;
+}
+
+interface FakeWorld {
+  calls: RecordedCall[];
+  login: { status: number; body: unknown; tokenHeader: string | null };
+  devices: { status: number; body: unknown; tokenHeader: string | null };
+  p2pTicket: string | undefined;
+  p2pStatus: number;
+  statusOnline: boolean;
+  relayLive: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
+  relayCommand: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
+}
+
+function rawDevices(): Record<string, unknown>[] {
+  return [
+    {
+      deviceId: "DEV-TENCENT",
+      deviceName: "婴儿房",
+      p2pDeviceName: "P2P-TENCENT",
+      online: 1,
+      deviceType: "30",
+      productId: "PROD-TENCENT",
+      deviceSecrect: "SECRET-DEVICE-KEY",
+      token: "UPSTREAM-TOKEN-MUST-NOT-LEAK",
+      xp2pInfo: "RAW-XP2P-TICKET",
+      extra: { nested: true },
+    },
+    {
+      deviceId: "DEV-TUTK",
+      deviceName: "客厅",
+      p2pDeviceName: "",
+      online: true,
+      deviceType: "3",
+      productId: "",
+      tutkId: "TUTK-UID-1",
+      deviceSecrect: "SECRET-TUTK",
+    },
+    {
+      deviceId: "DEV-OFFLINE",
+      deviceName: "卧室",
+      p2pDeviceName: "P2P-OFFLINE",
+      online: 0,
+      deviceType: "33",
+      productId: "PROD-OFFLINE",
+    },
+    {
+      deviceId: "DEV-MISSING",
+      deviceName: "缺参数",
+      p2pDeviceName: "",
+      online: true,
+      deviceType: "37",
+      productId: "",
+    },
+  ];
+}
+
+function headersToObject(headers: unknown): Record<string, string> {
+  if (!headers) return {};
+  if (headers instanceof Headers) {
+    return Object.fromEntries([...headers.entries()].map(([key, value]) => [key.toLowerCase(), value]));
+  }
+  if (Array.isArray(headers)) {
+    return Object.fromEntries(
+      (headers as Array<[string, string]>).map(([key, value]) => [key.toLowerCase(), String(value)]),
+    );
+  }
+  return Object.fromEntries(
+    Object.entries(headers as Record<string, unknown>).map(([key, value]) => [key.toLowerCase(), String(value)]),
+  );
+}
+
+function jsonResponse(value: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(value), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
+function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
+  const world: FakeWorld = {
+    calls: [],
+    login: {
+      status: 200,
+      body: { is_success: 1, data: { userId: USER_ID, nickname: "测试用户" } },
+      tokenHeader: INITIAL_TOKEN,
+    },
+    devices: {
+      status: 200,
+      body: { is_success: 1, data: rawDevices() },
+      tokenHeader: null,
+    },
+    p2pTicket: "XP2P-TICKET-abc123",
+    p2pStatus: 200,
+    statusOnline: true,
+    relayLive: () =>
+      new Response(new Uint8Array([0x46, 0x4c, 0x56, 0x01]), {
+        status: 200,
+        headers: { "content-type": "video/x-flv" },
+      }),
+    relayCommand: () => jsonResponse({ ok: true }),
+  };
+
+  const fetchFn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const call: RecordedCall = {
+      url,
+      method: (init.method ?? "GET").toUpperCase(),
+      headers: headersToObject(init.headers),
+      body: typeof init.body === "string" ? init.body : "",
+    };
+    world.calls.push(call);
+
+    if (url.origin === "https://hmbaby.simshine.cn") {
+      switch (url.pathname) {
+        case "/user/api/auth/v1/v2/login": {
+          const headers: Record<string, string> = world.login.tokenHeader
+            ? { token: world.login.tokenHeader }
+            : {};
+          return jsonResponse(world.login.body, world.login.status, headers);
+        }
+        case "/bind/bind/getDeviceByUserId": {
+          const headers: Record<string, string> = world.devices.tokenHeader
+            ? { token: world.devices.tokenHeader }
+            : {};
+          return jsonResponse(world.devices.body, world.devices.status, headers);
+        }
+        case "/bind/bind/getScP2pInfo":
+          return jsonResponse(
+            {
+              is_success: 1,
+              data:
+                world.p2pTicket === undefined
+                  ? {}
+                  : { _sys_xp2p_info: { value: world.p2pTicket } },
+            },
+            world.p2pStatus,
+          );
+        case "/bind/bind/getTencentDeviceStatus":
+          return jsonResponse({ is_success: 1, data: { online: world.statusOnline } });
+        default:
+          return jsonResponse({ is_success: 0, msg: "unknown path" }, 404);
+      }
+    }
+
+    if (url.origin === "http://127.0.0.1:8788") {
+      if (url.pathname === "/live") return world.relayLive(call, init);
+      if (url.pathname === "/command") return world.relayCommand(call, init);
+    }
+
+    return jsonResponse({ error: "unexpected fetch" }, 500);
+  };
+
+  return { world, fetchFn: fetchFn as typeof fetch };
+}
+
+/* ------------------------------------------------------------------ */
+/* Harness helpers                                                     */
+/* ------------------------------------------------------------------ */
+
+const apps: FastifyInstance[] = [];
+
+afterEach(async () => {
+  while (apps.length > 0) {
+    const app = apps.pop();
+    if (app) await app.close();
+  }
+});
+
+interface Harness {
+  app: FastifyInstance;
+  world: FakeWorld;
+  clock: { value: number };
+}
+
+async function setup(deps: Omit<BuildAppDeps, "fetchFn"> = {}): Promise<Harness> {
+  const { world, fetchFn } = createWorld();
+  const clock = { value: 1_700_000_000_000 };
+  const app = await buildApp({
+    fetchFn,
+    relayOrigin: "http://127.0.0.1:8788",
+    nowFn: () => clock.value,
+    ...deps,
+  });
+  apps.push(app);
+  return { app, world, clock };
+}
+
+function sidFrom(response: { headers: Record<string, unknown> }): string {
+  const header = response.headers["set-cookie"];
+  const raw = Array.isArray(header) ? header[0] : header;
+  expect(typeof raw).toBe("string");
+  const match = /\bsid=([^;]*)/.exec(String(raw));
+  expect(match).not.toBeNull();
+  return match?.[1] ?? "";
+}
+
+async function login(h: Harness, phone = PHONE, pwd = PASSWORD): Promise<{ sid: string; cookie: string }> {
+  const response = await h.app.inject({
+    method: "POST",
+    url: "/api/auth/login",
+    payload: { phone, pwd },
+  });
+  expect(response.statusCode).toBe(200);
+  const sid = sidFrom(response);
+  expect(sid.length).toBeGreaterThan(10);
+  return { sid, cookie: `sid=${sid}` };
+}
+
+async function loadDevices(h: Harness, cookie: string): Promise<void> {
+  const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
+  expect(response.statusCode).toBe(200);
+}
+
+async function unlockLive(h: Harness, cookie: string, deviceId = "DEV-TENCENT", quality = "high"): Promise<void> {
+  const response = await h.app.inject({
+    method: "GET",
+    url: `/api/devices/${encodeURIComponent(deviceId)}/live?quality=${quality}`,
+    headers: { cookie },
+  });
+  expect(response.statusCode).toBe(200);
+}
+
+function decodeEncrypted(body: string): Record<string, string> {
+  const data = new URLSearchParams(body).get("data");
+  expect(typeof data).toBe("string");
+  const plain = decryptPostBodyForTest(String(data));
+  return Object.fromEntries(new URLSearchParams(plain));
+}
+
+function upstreamCalls(world: FakeWorld, pathname: string): RecordedCall[] {
+  return world.calls.filter(call => call.url.origin === "https://hmbaby.simshine.cn" && call.url.pathname === pathname);
+}
+
+function relayCalls(world: FakeWorld, pathname: string): RecordedCall[] {
+  return world.calls.filter(call => call.url.origin === "http://127.0.0.1:8788" && call.url.pathname === pathname);
+}
+
+/* ------------------------------------------------------------------ */
+/* 1. Authentication                                                   */
+/* ------------------------------------------------------------------ */
+
+describe("POST /api/auth/login", () => {
+  it("sets an HttpOnly sid cookie and keeps credentials server-side only", async () => {
+    const h = await setup();
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: `  ${PHONE}  `, pwd: `  ${PASSWORD}  ` },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true, displayName: "测试用户" });
+
+    const setCookie = String(response.headers["set-cookie"]);
+    expect(setCookie).toMatch(/^sid=/);
+    expect(setCookie.toLowerCase()).toContain("httponly");
+    expect(setCookie.toLowerCase()).toContain("samesite=strict");
+    expect(setCookie.toLowerCase()).toContain("path=/");
+
+    // Nothing upstream-identifying may cross the browser boundary.
+    expect(response.body).not.toContain(INITIAL_TOKEN);
+    expect(response.body).not.toContain(String(USER_ID));
+    expect(response.body).not.toContain("token");
+    expect(response.body).not.toContain("secret");
+
+    // The login request itself is the real encrypted form body.
+    const loginCall = upstreamCalls(h.world, "/user/api/auth/v1/v2/login")[0];
+    expect(loginCall.method).toBe("POST");
+    expect(loginCall.headers["content-type"]).toBe("application/x-www-form-urlencoded");
+    const params = decodeEncrypted(loginCall.body);
+    expect(params.phone).toBe(PHONE);
+    expect(params.pwd).toBe(PASSWORD);
+    expect(params.phoneType).toBe("0");
+    expect(params.channel).toBe("oss");
+    expect(params.model).toBe("Android,WebGateway/1.0,14,3.4.2(193)");
+    expect(params.uniqueDevice).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(params.reqType).toBe("1");
+
+    // Session works and the token/userId were retained in memory for upstream calls.
+    const cookie = `sid=${sidFrom(response)}`;
+    const me = await h.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } });
+    expect(me.statusCode).toBe(200);
+    expect(me.json()).toEqual({ ok: true, displayName: "测试用户" });
+
+    await loadDevices(h, cookie);
+    const deviceCall = upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")[0];
+    expect(deviceCall.headers.token).toBe(INITIAL_TOKEN);
+    expect(deviceCall.headers.secret).toBe(String(USER_ID));
+    expect(deviceCall.headers.lang).toBe("cn");
+    expect(deviceCall.headers.apptype).toBe("1");
+    expect(deviceCall.headers.ua).toBe("0");
+    expect(deviceCall.headers.version).toBe("3.4.2");
+    expect(decodeEncrypted(deviceCall.body).userId).toBe(String(USER_ID));
+  });
+
+  it("uses a stable uniqueDevice UUID for the process", async () => {
+    const h = await setup();
+    await login(h);
+    await login(h);
+    const calls = upstreamCalls(h.world, "/user/api/auth/v1/v2/login");
+    const first = decodeEncrypted(calls[0].body).uniqueDevice;
+    const second = decodeEncrypted(calls[1].body).uniqueDevice;
+    expect(first).toBe(second);
+  });
+
+  it("maps 500616 in is_success to 403 sms_verification_required", async () => {
+    const h = await setup();
+    h.world.login.status = 200;
+    h.world.login.body = { is_success: 500616, msg: "需要短信验证" };
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "sms_verification_required",
+      message: "需要短信验证",
+    });
+    expect(response.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("maps 500616 in body.code to 403 as well", async () => {
+    const h = await setup();
+    h.world.login.body = { is_success: 0, code: "500616", msg: "请先验证手机号" };
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ ok: false, reason: "sms_verification_required" });
+  });
+
+  it("maps other business failures to 401 invalid_credentials", async () => {
+    const h = await setup();
+    h.world.login.body = { is_success: 0, msg: "手机号或密码错误" };
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: "wrong" },
+    });
+
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "invalid_credentials",
+      message: "手机号或密码错误",
+    });
+  });
+
+  it("rotates the upstream token when a response header carries a new one", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+
+    h.world.devices.tokenHeader = "token-rotated";
+    await loadDevices(h, cookie);
+    h.world.devices.tokenHeader = null;
+    await loadDevices(h, cookie);
+
+    const calls = upstreamCalls(h.world, "/bind/bind/getDeviceByUserId");
+    expect(calls).toHaveLength(2);
+    expect(calls[0].headers.token).toBe(INITIAL_TOKEN);
+    expect(calls[1].headers.token).toBe("token-rotated");
+  });
+
+  it("falls back to body.data.token when the header is absent", async () => {
+    const h = await setup();
+    h.world.login.tokenHeader = null;
+    h.world.login.body = {
+      is_success: "1",
+      data: { userId: USER_ID, token: "body-token", phone: "13900139000" },
+    };
+
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+    expect(upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")[0].headers.token).toBe("body-token");
+  });
+});
+
+describe("GET /api/auth/me", () => {
+  it("returns 401 without a session cookie", async () => {
+    const h = await setup();
+    const response = await h.app.inject({ method: "GET", url: "/api/auth/me" });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({ ok: false, reason: "unauthorized" });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 2. Device whitelist                                                 */
+/* ------------------------------------------------------------------ */
+
+describe("GET /api/devices", () => {
+  it("returns only whitelisted fields and derives protocol", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+
+    const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+
+    const body = response.json() as { ok: true; devices: Record<string, unknown>[] };
+    expect(body.ok).toBe(true);
+    expect(body.devices).toHaveLength(4);
+
+    expect(body.devices[0]).toEqual({
+      deviceId: "DEV-TENCENT",
+      deviceName: "婴儿房",
+      p2pDeviceName: "P2P-TENCENT",
+      online: true,
+      deviceType: "30",
+      productId: "PROD-TENCENT",
+      protocol: "tencent",
+    });
+    expect(Object.keys(body.devices[0]).sort()).toEqual(
+      ["deviceId", "deviceName", "online", "p2pDeviceName", "productId", "protocol", "deviceType"].sort(),
+    );
+    expect(body.devices[1]).toMatchObject({ deviceId: "DEV-TUTK", protocol: "tutk", online: true });
+    expect(body.devices[2]).toMatchObject({ deviceId: "DEV-OFFLINE", protocol: "tencent", online: false });
+    expect(body.devices[3]).toMatchObject({ deviceId: "DEV-MISSING", protocol: "tencent" });
+
+    // Explicitly assert upstream secrets / unknown fields are stripped.
+    const serialized = JSON.stringify(body.devices);
+    expect(serialized).not.toContain("deviceSecrect");
+    expect(serialized).not.toContain("SECRET-DEVICE-KEY");
+    expect(serialized).not.toContain("SECRET-TUTK");
+    expect(serialized).not.toContain("UPSTREAM-TOKEN-MUST-NOT-LEAK");
+    expect(serialized).not.toContain("RAW-XP2P-TICKET");
+    expect(serialized).not.toContain('"extra"');
+
+    for (const device of body.devices) {
+      expect(device).not.toHaveProperty("deviceSecrect");
+      expect(device).not.toHaveProperty("token");
+      expect(device).not.toHaveProperty("xp2pInfo");
+      expect(device).not.toHaveProperty("tutkId");
+    }
+  });
+
+  it("returns 401 without a session", async () => {
+    const h = await setup();
+    const response = await h.app.inject({ method: "GET", url: "/api/devices" });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("falls back to getTencentDeviceStatus when the list omits online", async () => {
+    const h = await setup();
+    h.world.devices.body = {
+      is_success: 1,
+      data: {
+        list: [
+          {
+            deviceId: "DEV-NO-STATUS",
+            deviceName: "书房",
+            p2pDeviceName: "P2P-NO-STATUS",
+            deviceType: "31",
+            productId: "PROD-NO-STATUS",
+          },
+        ],
+      },
+    };
+    h.world.statusOnline = true;
+    const { cookie } = await login(h);
+
+    const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { devices: Array<{ online: boolean; protocol: string }> };
+    expect(body.devices).toHaveLength(1);
+    expect(body.devices[0]).toMatchObject({ online: true, protocol: "tencent" });
+
+    const statusCall = upstreamCalls(h.world, "/bind/bind/getTencentDeviceStatus")[0];
+    expect(statusCall).toBeDefined();
+    expect(decodeEncrypted(statusCall.body)).toMatchObject({
+      deviceName: "P2P-NO-STATUS",
+      productId: "PROD-NO-STATUS",
+    });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 3. Live authorization states                                        */
+/* ------------------------------------------------------------------ */
+
+describe("GET /api/devices/:id/live", () => {
+  it("returns a tencent stream URL without leaking xp2pInfo", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live?quality=high",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { ok: true; mode: string; streamUrl: string; expiresIn: number };
+    expect(body).toEqual({
+      ok: true,
+      mode: "tencent",
+      streamUrl: "/live/DEV-TENCENT.flv?quality=high",
+      expiresIn: 60,
+    });
+    expect(response.body).not.toContain("XP2P-TICKET");
+    expect(response.body).not.toContain("xp2pInfo");
+    expect(response.body).not.toContain("SECRET");
+
+    const p2pCall = upstreamCalls(h.world, "/bind/bind/getScP2pInfo")[0];
+    const params = decodeEncrypted(p2pCall.body);
+    expect(params).toMatchObject({
+      deviceName: "P2P-TENCENT",
+      productId: "PROD-TENCENT",
+      secret: String(USER_ID),
+    });
+  });
+
+  it("defaults quality to high", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live",
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { streamUrl: string }).streamUrl).toContain("quality=high");
+  });
+
+  it("returns protocol_unsupported for TUTK devices", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TUTK/live",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true, mode: "tutk", reason: "protocol_unsupported" });
+  });
+
+  it("returns 409 for offline Tencent devices", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-OFFLINE/live",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ ok: false, reason: "offline", message: "设备当前离线" });
+  });
+
+  it("returns 422 when P2P fields are missing", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-MISSING/live",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "missing_fields",
+      message: "设备缺少 P2P 参数",
+    });
+  });
+
+  it("returns 422 when the upstream gives no XP2P ticket", async () => {
+    const h = await setup();
+    h.world.p2pTicket = undefined;
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "missing_fields",
+      message: "未获取到 XP2P 票据",
+    });
+  });
+
+  it("rejects devices the account does not own with 403", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-NOT-MINE/live",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ ok: false, reason: "forbidden" });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 4. FLV relay streaming                                              */
+/* ------------------------------------------------------------------ */
+
+describe("GET /live/:deviceId.flv", () => {
+  it("rejects a missing session cookie with 401", async () => {
+    const h = await setup();
+    const response = await h.app.inject({ method: "GET", url: "/live/DEV-TENCENT.flv" });
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("rejects an unowned device with 403", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+    await unlockLive(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/live/DEV-NOT-MINE.flv",
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(403);
+  });
+
+  it("rejects a missing or expired playback grant with 403", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const withoutGrant = await h.app.inject({
+      method: "GET",
+      url: "/live/DEV-TENCENT.flv",
+      headers: { cookie },
+    });
+    expect(withoutGrant.statusCode).toBe(403);
+
+    await unlockLive(h, cookie);
+    h.clock.value += 60_000;
+
+    const expired = await h.app.inject({
+      method: "GET",
+      url: "/live/DEV-TENCENT.flv",
+      headers: { cookie },
+    });
+    expect(expired.statusCode).toBe(403);
+    expect(expired.json()).toMatchObject({ ok: false, reason: "grant_expired" });
+  });
+
+  it("streams relay bytes when the grant is valid", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+    await unlockLive(h, cookie, "DEV-TENCENT", "super2k");
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/live/DEV-TENCENT.flv?quality=super2k",
+      headers: { cookie },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toContain("video/x-flv");
+    expect(response.rawPayload).toEqual(Buffer.from([0x46, 0x4c, 0x56, 0x01]));
+
+    const relayCall = relayCalls(h.world, "/live")[0];
+    expect(relayCall).toBeDefined();
+    expect(relayCall.url.searchParams.get("productId")).toBe("PROD-TENCENT");
+    expect(relayCall.url.searchParams.get("deviceName")).toBe("P2P-TENCENT");
+    expect(relayCall.url.searchParams.get("xp2pInfo")).toBe("XP2P-TICKET-abc123");
+    expect(relayCall.url.searchParams.get("streamPath")).toBe(
+      "ipc.flv?action=live&channel=0&quality=super2k&user_args=DEV-TENCENT",
+    );
+  });
+
+  it("aborts the active relay fetch on logout", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+    await unlockLive(h, cookie);
+
+    let aborted = false;
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+      markStarted = resolve;
+    });
+
+    h.world.relayLive = (_call, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        markStarted();
+        const signal = init.signal;
+        const onAbort = (): void => {
+          aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        if (signal?.aborted) onAbort();
+        else signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+    const streamPromise = h.app.inject({
+      method: "GET",
+      url: "/live/DEV-TENCENT.flv",
+      headers: { cookie },
+    });
+    await started;
+
+    const logout = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/logout",
+      headers: { cookie },
+    });
+    expect(logout.statusCode).toBe(204);
+    expect(String(logout.headers["set-cookie"]).toLowerCase()).toContain("sid=");
+
+    const streamResponse = await streamPromise;
+    expect(aborted).toBe(true);
+    expect([499, 502]).toContain(streamResponse.statusCode);
+
+    // The cookie is dead now.
+    const me = await h.app.inject({ method: "GET", url: "/api/auth/me", headers: { cookie } });
+    expect(me.statusCode).toBe(401);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 5. Camera commands                                                  */
+/* ------------------------------------------------------------------ */
+
+describe("POST /api/devices/:id/command", () => {
+  it("builds the exact PTZ payload and forwards it to the relay", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const command: CameraCommand = { type: "ptz", direction: "UP" };
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: command,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true, relayed: true });
+
+    const relayCall = relayCalls(h.world, "/command")[0];
+    expect(relayCall.method).toBe("POST");
+    expect(relayCall.headers["content-type"]).toBe("application/json");
+    const relayBody = JSON.parse(relayCall.body) as Record<string, string>;
+    expect(relayBody).toEqual({
+      productId: "PROD-TENCENT",
+      deviceName: "P2P-TENCENT",
+      xp2pInfo: "XP2P-TICKET-abc123",
+      cmdPayload: buildXp2pCmdPayload(command, PHONE),
+    });
+    expect(relayBody.cmdPayload).toBe(
+      `action=user_define&channel=0&cmd=UYTKZ,UP,${PHONE},${PHONE}`,
+    );
+    expect(relayBody.cmdPayload).toContain(`UYTKZ,UP,${PHONE}`);
+  });
+
+  it("forwards FORCE_RGB,1 for night vision", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const command: CameraCommand = { type: "night_vision", forceIr: true };
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: command,
+    });
+
+    expect(response.statusCode).toBe(200);
+    const relayBody = JSON.parse(relayCalls(h.world, "/command")[0].body) as Record<string, string>;
+    expect(relayBody.cmdPayload).toBe(buildXp2pCmdPayload(command, PHONE));
+    expect(relayBody.cmdPayload).toContain("FORCE_RGB,1");
+  });
+
+  it("returns 503 relay_unavailable when the relay answers with an error", async () => {
+    const h = await setup();
+    h.world.relayCommand = () => jsonResponse({ error: "down" }, 500);
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ ok: false, reason: "relay_unavailable" });
+  });
+
+  it("returns 503 relay_unavailable when the relay is unreachable", async () => {
+    const h = await setup();
+    h.world.relayCommand = () => Promise.reject(new Error("connect ECONNREFUSED"));
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "watermark", disabled: true },
+    });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ ok: false, reason: "relay_unavailable" });
+  });
+
+  it("rejects unowned devices, unsupported protocols and invalid payloads", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const unowned = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-NOT-MINE/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(unowned.statusCode).toBe(403);
+
+    const tutk = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TUTK/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(tutk.statusCode).toBe(422);
+
+    const invalid = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "ptz", direction: "SIDEWAYS" },
+    });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.json()).toMatchObject({ ok: false, reason: "invalid_command" });
+  });
+
+  it("returns 422 when no XP2P ticket is available", async () => {
+    const h = await setup();
+    h.world.p2pTicket = undefined;
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toMatchObject({ ok: false, reason: "missing_fields" });
+  });
+});

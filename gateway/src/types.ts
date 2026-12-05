@@ -1,0 +1,94 @@
+/**
+ * Shared gateway types.
+ *
+ * The browser-facing shapes are a 1:1 copy of `web/src/types.ts`; the browser must never see
+ * any upstream credential (`token`, `USERUID`, `xp2pInfo`, `deviceSecrect`, ...).
+ */
+import type { CameraCommand, PtzDirection, QualityLevel } from "./commands.js";
+
+export type { CameraCommand, PtzDirection };
+
+/** Tracking mode, matching the browser contract. */
+export type TrackMode = 0 | 1 | 2;
+/** Cry-detection sensitivity, matching the browser contract. */
+export type CryLevel = 0 | 1 | 2;
+/** Flip axis, matching the browser contract. */
+export type FlipAxis = "horizontal" | "vertical";
+
+/** Streaming protocol used by a camera. */
+export type Protocol = "tencent" | "tutk" | "unknown";
+
+/**
+ * Strict whitelist of the fields exposed for a camera. Keep this in sync with
+ * `web/src/types.ts` -- never add raw upstream fields here.
+ */
+export interface DeviceItem {
+  deviceId: string;
+  deviceName: string;
+  p2pDeviceName: string;
+  online: boolean;
+  deviceType: string;
+  productId: string;
+  protocol: Protocol;
+}
+
+/** Credentials obtained from the official Simshine login endpoint, kept in server memory only. */
+export interface UpstreamCredentials {
+  token: string;
+  userId: string;
+  phone: string;
+  displayName: string;
+  uniqueDevice: string;
+}
+
+/** Result of `UpstreamClient.login()`. */
+export type LoginResult =
+  | { ok: true; credentials: UpstreamCredentials }
+  | { ok: false; reason: "sms_verification_required" | "invalid_credentials"; message: string };
+
+/** A short-lived authorization to open a relay stream for one device. */
+export interface PlaybackGrant {
+  deviceId: string;
+  xp2pInfo: string;
+  productId: string;
+  p2pDeviceName: string;
+  quality: QualityLevel;
+  expiresAt: number;
+}
+
+/** Allowed quality levels, re-exported for route validation. */
+export const QUALITY_LEVELS: readonly QualityLevel[] = ["super2k", "super4k", "high", "standard"];
+
+/** Browser-facing quality alias, matching `web/src/types.ts`. */
+export type LiveQuality = QualityLevel;
+
+/** Success payload for a Tencent live session. */
+export interface LiveTencentResponse {
+  ok: true;
+  mode: "tencent";
+  streamUrl: string;
+  /** Seconds until `streamUrl` expires. */
+  expiresIn: number;
+}
+
+/** TUTK devices are listed but cannot be streamed by this gateway yet. */
+export interface LiveTutkResponse {
+  ok: true;
+  mode: "tutk";
+  reason: "protocol_unsupported";
+}
+
+export type LiveResponse = LiveTencentResponse | LiveTutkResponse;
+
+export interface CommandOkResponse {
+  ok: true;
+  relayed: boolean;
+  message?: string;
+}
+
+export interface SessionInfo {
+  displayName?: string;
+}
+
+/** Name of the HttpOnly browser session cookie. */
+export const SID_COOKIE = "sid";

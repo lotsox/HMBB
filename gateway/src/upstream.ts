@@ -1,0 +1,351 @@
+/**
+ * Client for the official Simshine cloud API (`https://hmbaby.simshine.cn/`).
+ *
+ * Only this module ever sees upstream credentials. Every response is checked for a rotated
+ * `token` header, and every browser-facing device object is rebuilt from a strict whitelist so
+ * that `deviceSecrect`, raw p2p tickets and other internal fields cannot leak.
+ */
+import { randomUUID } from "node:crypto";
+
+import { postBody, serializeParams } from "./crypto.js";
+import type { Session } from "./session.js";
+import type { DeviceItem, LoginResult, Protocol, UpstreamCredentials } from "./types.js";
+
+export const UPSTREAM_ORIGIN = "https://hmbaby.simshine.cn";
+
+const LOGIN_PATH = "user/api/auth/v1/v2/login";
+const DEVICE_LIST_PATH = "bind/bind/getDeviceByUserId";
+const P2P_INFO_PATH = "bind/bind/getScP2pInfo";
+const DEVICE_STATUS_PATH = "bind/bind/getTencentDeviceStatus";
+
+/** Device types that belong to the Tencent baby2/3/4 family (`ta/c.java:g()`). */
+const TENCENT_DEVICE_TYPES = new Set(["9", "30", "31", "33", "34", "37", "38"]);
+
+const APP_MODEL = "Android,WebGateway/1.0,14,3.4.2(193)";
+
+type FetchFn = typeof fetch;
+type JsonObject = Record<string, unknown>;
+
+/** Thrown when an upstream call fails unexpectedly. Routes translate it into a 502. */
+export class UpstreamError extends Error {
+  override readonly name = "UpstreamError";
+}
+
+export interface UpstreamClientOptions {
+  fetchFn?: FetchFn;
+  nowFn?: () => number;
+  baseUrl?: string;
+  /** Stable per-gateway-instance device UUID; generated once when omitted. */
+  uniqueDevice?: string;
+}
+
+function asObject(value: unknown): JsonObject | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as JsonObject) : null;
+}
+
+function asString(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return "";
+}
+
+function pickString(obj: JsonObject | null, ...keys: string[]): string {
+  if (!obj) return "";
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  }
+  return "";
+}
+
+function toBoolean(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value === 1;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "1" || normalized === "true" || normalized === "online" || normalized === "on";
+  }
+  return false;
+}
+
+function isSuccessFlag(value: unknown): boolean {
+  return value === 1 || value === "1" || value === true;
+}
+
+/** True when the device payload already carried an explicit online flag. */
+function hasOnlineValue(raw: JsonObject): boolean {
+  return ["online", "isOnline", "is_online", "onlineStatus", "online_status"].some(
+    key => raw[key] !== undefined && raw[key] !== null,
+  );
+}
+
+/** True when either success/code field carries the Simshine SMS-verification error. */
+function isSmsVerificationRequired(body: JsonObject): boolean {
+  return (
+    String(body.is_success ?? "") === "500616" ||
+    String(body.code ?? "") === "500616" ||
+    String(asObject(body.data)?.code ?? "") === "500616"
+  );
+}
+
+function protocolOf(raw: JsonObject, p2pDeviceName: string, productId: string): Protocol {
+  const deviceType = pickString(raw, "deviceType", "device_type", "type");
+  const tutkId = pickString(raw, "tutkId", "tutk_id", "tutkUID", "tutk_uid");
+  if ((p2pDeviceName.length > 0 && productId.length > 0) || TENCENT_DEVICE_TYPES.has(deviceType)) {
+    return "tencent";
+  }
+  if (tutkId.length > 0) return "tutk";
+  return "unknown";
+}
+
+/**
+ * Rebuilds one raw upstream device into the browser whitelist. Deliberately whitelists fields
+ * instead of spreading the raw object, so unknown secret fields can never escape.
+ */
+export function toDeviceItem(raw: JsonObject): DeviceItem | null {
+  const deviceId = pickString(raw, "deviceId", "device_id", "id");
+  if (deviceId.length === 0) return null;
+
+  const p2pDeviceName = pickString(
+    raw,
+    "p2pDeviceName",
+    "p2p_device_name",
+    "p2pName",
+    "p2p_name",
+    "deviceP2pName",
+  );
+  const productId = pickString(raw, "productId", "product_id");
+  const deviceName =
+    pickString(raw, "deviceName", "device_name", "name") || p2pDeviceName || deviceId;
+  const deviceType = pickString(raw, "deviceType", "device_type", "type");
+  const online = toBoolean(
+    raw.online ?? raw.isOnline ?? raw.is_online ?? raw.onlineStatus ?? raw.online_status,
+  );
+
+  return {
+    deviceId,
+    deviceName,
+    p2pDeviceName,
+    online,
+    deviceType,
+    productId,
+    protocol: protocolOf(raw, p2pDeviceName, productId),
+  };
+}
+
+/** Extracts the raw array from the several shapes the API has used (`data`, `data.list`, ...). */
+function extractDeviceArray(body: JsonObject): unknown[] {
+  const data = body.data;
+  if (Array.isArray(data)) return data;
+  const obj = asObject(data);
+  if (!obj) return [];
+  for (const key of ["list", "devices", "records", "rows"]) {
+    const value = obj[key];
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+function readXp2pInfo(body: JsonObject): string | undefined {
+  const data = asObject(body.data);
+  if (!data) return undefined;
+  const sys = asObject(data._sys_xp2p_info);
+  const nested = sys ? asString(sys.value).trim() : "";
+  if (nested.length > 0) return nested;
+  const direct = asString(data.xp2pInfo ?? data.xp2p_info).trim();
+  if (direct.length > 0) return direct;
+  return undefined;
+}
+
+export class UpstreamClient {
+  private readonly fetchFn: FetchFn;
+  private readonly nowFn: () => number;
+  private readonly baseUrl: string;
+  readonly uniqueDevice: string;
+
+  constructor(options: UpstreamClientOptions = {}) {
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.nowFn = options.nowFn ?? Date.now;
+    this.baseUrl = (options.baseUrl ?? UPSTREAM_ORIGIN).endsWith("/")
+      ? (options.baseUrl ?? UPSTREAM_ORIGIN)
+      : `${options.baseUrl ?? UPSTREAM_ORIGIN}/`;
+    this.uniqueDevice = options.uniqueDevice ?? randomUUID();
+  }
+
+  /**
+   * Sends one encrypted form request. The `data` field is exactly what OkHttp's `FormBody`
+   * would produce: `data=${encodeURIComponent(postBody(...))}`.
+   */
+  private async call(
+    path: string,
+    params: Record<string, string>,
+    mode: 1 | 2,
+    session?: Session,
+  ): Promise<{ response: Response; body: JsonObject }> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    };
+    if (session) {
+      headers.token = session.token;
+      headers.secret = session.userId;
+      headers.lang = "cn";
+      headers.appType = "1";
+      headers.ua = "0";
+      headers.version = "3.4.2";
+    }
+
+    const data = postBody(serializeParams(params), mode, Math.floor(this.nowFn() / 1_000));
+    const body = new URLSearchParams({ data }).toString();
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(new URL(path, this.baseUrl), {
+        method: "POST",
+        headers,
+        body,
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new UpstreamError(`官方服务不可达：${detail}`);
+    }
+
+    // Every authenticated response may rotate the token; keep it only in this process.
+    session?.updateToken(response.headers.get("token"));
+
+    const text = await response.text();
+    let parsed: unknown = null;
+    if (text.length > 0) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    return { response, body: asObject(parsed) ?? {} };
+  }
+
+  /** `user/api/auth/v1/v2/login` (mode 1). */
+  async login(phone: string, pwd: string): Promise<LoginResult> {
+    const cleanPhone = phone.trim();
+    const cleanPwd = pwd.trim();
+
+    let result: { response: Response; body: JsonObject };
+    try {
+      result = await this.call(LOGIN_PATH, {
+        phone: cleanPhone,
+        pwd: cleanPwd,
+        phoneType: "0",
+        channel: "oss",
+        model: APP_MODEL,
+        uniqueDevice: this.uniqueDevice,
+      }, 1);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "invalid_credentials",
+        message: error instanceof Error ? error.message : "登录失败",
+      };
+    }
+
+    const { response, body } = result;
+    const success = response.status === 200 && isSuccessFlag(body.is_success);
+
+    if (!success) {
+      if (isSmsVerificationRequired(body)) {
+        return {
+          ok: false,
+          reason: "sms_verification_required",
+          message: pickString(body, "msg", "message") || "需要短信验证",
+        };
+      }
+      return {
+        ok: false,
+        reason: "invalid_credentials",
+        message: pickString(body, "msg", "message") || "登录失败",
+      };
+    }
+
+    const data = asObject(body.data);
+    const token = (response.headers.get("token") ?? "").trim() || pickString(data, "token");
+    const credentials: UpstreamCredentials = {
+      token,
+      userId: pickString(data, "userId", "user_id", "uid"),
+      phone: cleanPhone,
+      displayName:
+        pickString(data, "nickname", "nickName", "phone") || cleanPhone,
+      uniqueDevice: this.uniqueDevice,
+    };
+    return { ok: true, credentials };
+  }
+
+  /** `bind/bind/getDeviceByUserId` (mode 2), rebuilt through the strict browser whitelist. */
+  async getDevices(session: Session): Promise<DeviceItem[]> {
+    const { response, body } = await this.call(DEVICE_LIST_PATH, { userId: session.userId }, 2, session);
+    if (response.status !== 200) {
+      throw new UpstreamError(`获取设备列表失败（HTTP ${response.status}）`);
+    }
+    if (!isSuccessFlag(body.is_success)) {
+      throw new UpstreamError(pickString(body, "msg", "message") || "获取设备列表失败");
+    }
+
+    const devices: DeviceItem[] = [];
+    const entries: Array<{ device: DeviceItem; raw: JsonObject }> = [];
+    for (const entry of extractDeviceArray(body)) {
+      const raw = asObject(entry);
+      if (!raw) continue;
+      const device = toDeviceItem(raw);
+      if (!device) continue;
+      devices.push(device);
+      entries.push({ device, raw });
+    }
+
+    // Some responses omit `online`; ask the Tencent status endpoint for those devices only.
+    await Promise.all(
+      entries.map(async ({ device, raw }) => {
+        if (device.protocol !== "tencent" || hasOnlineValue(raw)) return;
+        try {
+          device.online = await this.getTencentDeviceStatus(session, device);
+        } catch {
+          device.online = false;
+        }
+      }),
+    );
+
+    return devices;
+  }
+
+  /** `bind/bind/getScP2pInfo` (mode 2) -> the short-lived XP2P ticket. */
+  async getP2pInfo(session: Session, device: DeviceItem): Promise<string | undefined> {
+    const { response, body } = await this.call(
+      P2P_INFO_PATH,
+      {
+        deviceName: device.p2pDeviceName,
+        productId: device.productId,
+        secret: session.userId,
+      },
+      2,
+      session,
+    );
+    if (response.status !== 200) return undefined;
+    return readXp2pInfo(body);
+  }
+
+  /** `bind/bind/getTencentDeviceStatus` (mode 2). */
+  async getTencentDeviceStatus(session: Session, device: DeviceItem): Promise<boolean> {
+    const { response, body } = await this.call(
+      DEVICE_STATUS_PATH,
+      { deviceName: device.p2pDeviceName, productId: device.productId },
+      2,
+      session,
+    );
+    if (response.status !== 200) return false;
+    const data = body.data;
+    if (typeof data === "boolean" || typeof data === "number" || typeof data === "string") {
+      return toBoolean(data);
+    }
+    const obj = asObject(data);
+    return toBoolean(obj?.online ?? obj?.isOnline ?? obj?.status);
+  }
+}
