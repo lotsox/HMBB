@@ -1,0 +1,296 @@
+import type {
+  CameraCommand,
+  CommandOkResponse,
+  CryLevel,
+  DeviceItem,
+  LiveQuality,
+  LiveResponse,
+  SessionInfo,
+  TrackMode,
+} from "./types";
+
+/** `VITE_MOCK=1` → built-in mock data, no gateway required (standalone UI preview). */
+export const IS_MOCK = import.meta.env?.VITE_MOCK === "1";
+
+const API_BASE = "/api";
+
+/* ------------------------------------------------------------------ */
+/* Errors                                                               */
+/* ------------------------------------------------------------------ */
+
+/** Thrown for every non-2xx or `ok: false` gateway response. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly reason: string;
+
+  constructor(status: number, reason: string, message?: string) {
+    super(message ?? reason);
+    this.name = "ApiError";
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
+export function describeError(err: unknown): string {
+  if (err instanceof ApiError) return err.message || err.reason;
+  if (err instanceof Error && err.message) return err.message;
+  return "发生未知错误，请稍后重试";
+}
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+/** Register the app-wide "session expired" reaction ( invoked on every 401 ). */
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+interface ErrorBody {
+  ok?: unknown;
+  reason?: unknown;
+  message?: unknown;
+}
+
+async function readBody(res: Response): Promise<ErrorBody | null> {
+  if (res.status === 204) return null;
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as ErrorBody;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Single fetch helper. Always uses the HttpOnly session cookie
+ * (`credentials: "same-origin"`) and never touches Web Storage.
+ */
+async function request<T>(path: string, init: { method?: string; body?: string } = {}): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: init.method ?? "GET",
+      body: init.body,
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+      },
+    });
+  } catch {
+    throw new ApiError(0, "network_error", "无法连接本地网关（127.0.0.1:8787），请确认网关服务已启动");
+  }
+
+  const body = await readBody(res);
+  if (!res.ok || body?.ok === false) {
+    if (res.status === 401) unauthorizedHandler?.();
+    const reason = typeof body?.reason === "string" && body.reason ? body.reason : `http_${res.status}`;
+    const message = typeof body?.message === "string" && body.message ? body.message : undefined;
+    throw new ApiError(res.status, reason, message);
+  }
+  return body as T;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP implementation (real gateway)                                   */
+/* ------------------------------------------------------------------ */
+
+const httpApi = {
+  async login(phone: string, pwd: string): Promise<SessionInfo> {
+    return request<SessionInfo & { ok: true }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ phone, pwd }),
+    });
+  },
+
+  async logout(): Promise<void> {
+    await request<void>("/auth/logout", { method: "POST" });
+  },
+
+  async me(): Promise<SessionInfo> {
+    return request<SessionInfo & { ok: true }>("/auth/me");
+  },
+
+  async listDevices(): Promise<DeviceItem[]> {
+    const res = await request<{ ok: true; devices?: DeviceItem[] }>("/devices");
+    return Array.isArray(res.devices) ? res.devices : [];
+  },
+
+  async live(deviceId: string, quality: LiveQuality): Promise<LiveResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<LiveResponse>(`/devices/${id}/live?quality=${encodeURIComponent(quality)}`);
+  },
+
+  async command(deviceId: string, command: CameraCommand): Promise<CommandOkResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<CommandOkResponse>(`/devices/${id}/command`, {
+      method: "POST",
+      body: JSON.stringify(command),
+    });
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Mock implementation (VITE_MOCK=1)                                    */
+/* ------------------------------------------------------------------ */
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+const jitter = (base = 220): Promise<void> => sleep(base + Math.random() * 240);
+
+export const MOCK_DEVICES: readonly DeviceItem[] = [
+  {
+    deviceId: "HMBB-B4-7F3A21",
+    deviceName: "婴儿房",
+    p2pDeviceName: "BABY4-7F3A21",
+    online: true,
+    deviceType: "baby4",
+    productId: "SIMSHINE_BABY4",
+    protocol: "tencent",
+  },
+  {
+    deviceId: "HMBB-B3-2C91D0",
+    deviceName: "客厅",
+    p2pDeviceName: "TUTK-2C91D0",
+    online: true,
+    deviceType: "baby3",
+    productId: "SIMSHINE_BABY3",
+    protocol: "tutk",
+  },
+];
+
+interface MockSettings {
+  forceIr: boolean;
+  trackMode: TrackMode;
+  cryLevel: CryLevel;
+  sleepTracking: boolean;
+  flipH: boolean;
+  flipV: boolean;
+  led: boolean;
+  watermarkDisabled: boolean;
+}
+
+const defaultSettings = (): MockSettings => ({
+  forceIr: false,
+  trackMode: 0,
+  cryLevel: 1,
+  sleepTracking: false,
+  flipH: false,
+  flipV: false,
+  led: true,
+  watermarkDisabled: false,
+});
+
+const mockSettings = new Map<string, MockSettings>();
+let mockSession: SessionInfo | null = null;
+
+function findMockDevice(deviceId: string): DeviceItem {
+  const device = MOCK_DEVICES.find(d => d.deviceId === deviceId);
+  if (!device) throw new ApiError(404, "not_found", "未找到该设备");
+  return device;
+}
+
+export const mockApi = {
+  /** Any valid phone works. Password `sms` → simulates SMS verification; `wrong` → bad credentials. */
+  async login(phone: string, pwd: string): Promise<SessionInfo> {
+    await jitter(400);
+    const secret = pwd.trim().toLowerCase();
+    if (secret === "sms") throw new ApiError(403, "sms_verification_required", "需要短信验证");
+    if (secret === "wrong") throw new ApiError(401, "invalid_credentials", "手机号或密码错误");
+    if (!/^1\d{10}$/.test(phone)) throw new ApiError(400, "invalid_phone", "请输入正确的手机号");
+    mockSession = { displayName: `用户 ${phone.slice(-4)}` };
+    return { ...mockSession };
+  },
+
+  async logout(): Promise<void> {
+    await sleep(150);
+    mockSession = null;
+  },
+
+  async me(): Promise<SessionInfo> {
+    await sleep(150);
+    if (!mockSession) throw new ApiError(401, "unauthorized", "未登录");
+    return { ...mockSession };
+  },
+
+  async listDevices(): Promise<DeviceItem[]> {
+    await jitter();
+    return MOCK_DEVICES.map(d => ({ ...d }));
+  },
+
+  async live(deviceId: string, quality: LiveQuality): Promise<LiveResponse> {
+    await jitter(450);
+    const device = findMockDevice(deviceId);
+    if (!device.online) throw new ApiError(409, "offline", "设备离线");
+    if (device.protocol !== "tencent") {
+      return { ok: true, mode: "tutk", reason: "protocol_unsupported" };
+    }
+    return {
+      ok: true,
+      mode: "tencent",
+      streamUrl: `/live/mock/${deviceId}/${quality}.flv?token=mock-token`,
+      expiresIn: 3600,
+    };
+  },
+
+  async command(deviceId: string, command: CameraCommand): Promise<CommandOkResponse> {
+    await jitter();
+    const device = findMockDevice(deviceId);
+    if (!device.online) throw new ApiError(409, "offline", "设备离线，指令未送达");
+
+    const current = mockSettings.get(deviceId) ?? defaultSettings();
+    const next: MockSettings = { ...current };
+    switch (command.type) {
+      case "night_vision":
+        next.forceIr = command.forceIr;
+        break;
+      case "ptz_track":
+        next.trackMode = command.mode;
+        break;
+      case "cry_sensitivity":
+        next.cryLevel = command.level;
+        break;
+      case "sleep_tracking":
+        next.sleepTracking = command.enabled;
+        break;
+      case "flip":
+        if (command.axis === "horizontal") next.flipH = command.enabled;
+        else next.flipV = command.enabled;
+        break;
+      case "watermark":
+        next.watermarkDisabled = command.disabled;
+        break;
+      case "led":
+        next.led = command.enabled;
+        break;
+      case "ptz":
+        break;
+    }
+    mockSettings.set(deviceId, next);
+    return { ok: true, relayed: true };
+  },
+
+  settings(deviceId: string): MockSettings {
+    return { ...(mockSettings.get(deviceId) ?? defaultSettings()) };
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Public API                                                           */
+/* ------------------------------------------------------------------ */
+
+export const login = (phone: string, pwd: string): Promise<SessionInfo> =>
+  IS_MOCK ? mockApi.login(phone, pwd) : httpApi.login(phone, pwd);
+
+export const logout = (): Promise<void> => (IS_MOCK ? mockApi.logout() : httpApi.logout());
+
+export const getMe = (): Promise<SessionInfo> => (IS_MOCK ? mockApi.me() : httpApi.me());
+
+export const listDevices = (): Promise<DeviceItem[]> =>
+  IS_MOCK ? mockApi.listDevices() : httpApi.listDevices();
+
+export const getLiveStream = (deviceId: string, quality: LiveQuality): Promise<LiveResponse> =>
+  IS_MOCK ? mockApi.live(deviceId, quality) : httpApi.live(deviceId, quality);
+
+export const sendCommand = (deviceId: string, command: CameraCommand): Promise<CommandOkResponse> =>
+  IS_MOCK ? mockApi.command(deviceId, command) : httpApi.command(deviceId, command);
