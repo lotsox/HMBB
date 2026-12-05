@@ -1,0 +1,120 @@
+/**
+ * Camera control commands for the baby2 / baby3 / baby4 devices (Tencent XP2P IoT).
+ *
+ * Verified against the decompiled app (`StreamUtils.kt`, `Cmd.kt`, `CameraRotateDirectionUtils`
+ * = `com.simshine.baselib.util.h`, and the baby2 settings activities):
+ *
+ *   StreamUtils.getCmd(channel, sendMsg, phone)        -> `action=user_define&channel=${channel}&cmd=${sendMsg},${phone}`
+ *   StreamUtils.getStream(channel, quality, deviceId)  -> `ipc.flv?action=live&channel=${channel}&quality=${quality}&user_args=${deviceId}`
+ *
+ * All baby2/3/4 call sites use channel 0; the main live view uses quality `super/2k`, which
+ * `Stream.java` slash-strips to `super2k` right before `getStream(...)` (hence the slash-free
+ * {@link QualityLevel} values).
+ *
+ * NOTE on the real send path (`Cmd.sendCmdSync`): before `getCmd(...)` the app passes `sendMsg`
+ * through `EncryptUtils.encrypt(sendMsg, deviceId)` (native, `libImageDecrypt.so`), so the
+ * `cmd=` value on the wire is `encrypt(sendMsg) + "," + phone`. This module builds the
+ * *plaintext* form only; the device-keyed `encrypt` layer is a separate concern.
+ */
+
+export type PtzDirection = "UP" | "DOWN" | "LEFT" | "RIGHT";
+export type QualityLevel = "super2k" | "super4k" | "high" | "standard";
+
+export type CameraCommand =
+  /** `UYTKZ,${direction},${phone}` -- h.java appends `,phone` for Tencent-type devices (30/33/37). */
+  | { type: "ptz"; direction: PtzDirection }
+  /** `PTZ_TRACK,${mode}` -- 0=off, 1=person tracking, 2=baby tracking. */
+  | { type: "ptz_track"; mode: 0 | 1 | 2 }
+  /** `FORCE_RGB,0` (force color) / `FORCE_RGB,1` (force IR / night vision). */
+  | { type: "night_vision"; forceIr: boolean }
+  /** `CRY_DETECT_SENSE,${level}` -- 0=low, 1=mid, 2=high. */
+  | { type: "cry_sensitivity"; level: 0 | 1 | 2 }
+  /** `SLEEP_TRACKING,1|0`. */
+  | { type: "sleep_tracking"; enabled: boolean }
+  /** `UISPC,3,<0|1>` (horizontal) / `UISPC,4,<0|1>` (vertical) -- 1 = flipped. */
+  | { type: "flip"; axis: "horizontal" | "vertical"; enabled: boolean }
+  /** `DISABLE_LOGO_DISP,<0|1>` -- 1 = watermark hidden. */
+  | { type: "watermark"; disabled: boolean }
+  /** `SET_LED,<1|0>` -- 1 = LED on. */
+  | { type: "led"; enabled: boolean };
+
+/** Default channel used by every baby2/3/4 call site. */
+export const DEFAULT_CHANNEL = 0;
+
+/** Default quality of the main live view (`TencentIOT.SUPER_2K`, slash-stripped). */
+export const DEFAULT_QUALITY: QualityLevel = "super2k";
+
+/**
+ * Builds the raw `sendMsg` string for baby2/3/4 (the plaintext that goes into `cmd=...`).
+ *
+ * - ptz:            `UYTKZ,${direction},${phone}`
+ *                   h.java (CameraRotateDirectionUtils) emits the direction verbatim and appends
+ *                   `,${phone}` for Tencent-type devices (5/9/30/31/32/33/34/37 -> baby2/3/4 are
+ *                   30/33/37). Its flip-dependent inversion / single-letter `L`/`R` branch only
+ *                   applies to legacy non-Tencent device types and is intentionally not modelled.
+ * - ptz_track:      `PTZ_TRACK,${mode}`
+ * - night_vision:   `FORCE_RGB,${forceIr ? 1 : 0}`
+ * - cry_sensitivity:`CRY_DETECT_SENSE,${level}`
+ * - sleep_tracking: `SLEEP_TRACKING,${enabled ? 1 : 0}`
+ * - flip:           `UISPC,${axis === "horizontal" ? 3 : 4},${enabled ? 1 : 0}`
+ * - watermark:      `DISABLE_LOGO_DISP,${disabled ? 1 : 0}`
+ * - led:            `SET_LED,${enabled ? 1 : 0}`
+ */
+export function buildCommandMessage(cmd: CameraCommand, phone: string): string {
+  switch (cmd.type) {
+    case "ptz":
+      return `UYTKZ,${cmd.direction},${phone}`;
+    case "ptz_track":
+      return `PTZ_TRACK,${cmd.mode}`;
+    case "night_vision":
+      return `FORCE_RGB,${cmd.forceIr ? 1 : 0}`;
+    case "cry_sensitivity":
+      return `CRY_DETECT_SENSE,${cmd.level}`;
+    case "sleep_tracking":
+      return `SLEEP_TRACKING,${cmd.enabled ? 1 : 0}`;
+    case "flip":
+      return `UISPC,${cmd.axis === "horizontal" ? 3 : 4},${cmd.enabled ? 1 : 0}`;
+    case "watermark":
+      return `DISABLE_LOGO_DISP,${cmd.disabled ? 1 : 0}`;
+    case "led":
+      return `SET_LED,${cmd.enabled ? 1 : 0}`;
+    default: {
+      // Exhaustiveness guard: `cmd` is `never` here, so this fails to compile if a new
+      // CameraCommand variant is added without a case above.
+      const exhaustive: never = cmd;
+      throw new Error(`buildCommandMessage: unknown command type ${String((exhaustive as CameraCommand).type)}`);
+    }
+  }
+}
+
+/**
+ * Matches `StreamUtils.getCmd(channel, sendMsg, phone)` literally:
+ * `action=user_define&channel=${channel}&cmd=${sendMsg},${phone}`
+ * (`channel` defaults to {@link DEFAULT_CHANNEL} = 0; the Kotlin original returns the UTF-8 bytes
+ * of this string -- encode with `Buffer.from(payload, "utf8")` before sending.)
+ *
+ * `,${phone}` is ALWAYS appended, exactly like `StreamUtils.getCmd` does. Consequently a `ptz`
+ * command -- whose sendMsg already ends with `,${phone}` (see h.java) -- deliberately produces
+ * `cmd=UYTKZ,UP,13800000000,13800000000`, mirroring the app 1:1 (there the phone
+ * appears once inside the encrypted body and once as the plaintext suffix). No de-duplication is
+ * performed on purpose; the behaviour is pinned by tests.
+ */
+export function buildXp2pCmdPayload(cmd: CameraCommand, phone: string, channel: number = DEFAULT_CHANNEL): string {
+  const sendMsg = buildCommandMessage(cmd, phone);
+  return `action=user_define&channel=${channel}&cmd=${sendMsg},${phone}`;
+}
+
+/**
+ * Matches `StreamUtils.getStream(channel, quality, deviceId)`:
+ * `ipc.flv?action=live&channel=${channel}&quality=${quality}&user_args=${deviceId}`
+ * (`quality` defaults to {@link DEFAULT_QUALITY}, `channel` to {@link DEFAULT_CHANNEL}).
+ * The app prefixes this with the XP2P URL prefix (`Stream.getUrlPrefix()`), which is not part of
+ * this helper.
+ */
+export function buildXp2pLiveUrl(
+  deviceId: string,
+  quality: QualityLevel = DEFAULT_QUALITY,
+  channel: number = DEFAULT_CHANNEL,
+): string {
+  return `ipc.flv?action=live&channel=${channel}&quality=${quality}&user_args=${deviceId}`;
+}

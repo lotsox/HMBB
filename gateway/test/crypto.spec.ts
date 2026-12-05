@@ -1,0 +1,354 @@
+/**
+ * Unit tests for gateway/src/crypto.ts and gateway/src/commands.ts.
+ *
+ * Crypto tests verify postBody() three independent ways:
+ *   1. Known-answer vectors (KAT_*) generated with the OpenSSL CLI + md5sum -- the same libcrypto
+ *      that libImageDecrypt.so links -- NOT with the module under test:
+ *        core="${params}&reqType=${mode}&timestamp=${ts}"; sign=$(printf '%s' "${core}${SALT}" | md5sum)
+ *        inner=$(printf '%s' "${core}&sign=${sign}" | openssl enc -aes-128-cbc -K $KEY -iv $IV -base64 -A)
+ *        outer=$(printf '%s' "$inner" | base64 -w0)
+ *   2. Independent re-derivation with raw node:crypto primitives (helpers below, written from scratch).
+ *   3. Structural checks of the DOUBLE Base64 wrapping.
+ */
+import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
+import { describe, expect, it } from "vitest";
+
+import { AES_IV, AES_KEY, SALT, decryptPostBodyForTest, postBody, serializeParams } from "../src/crypto.js";
+import {
+  DEFAULT_CHANNEL,
+  DEFAULT_QUALITY,
+  buildCommandMessage,
+  buildXp2pCmdPayload,
+  buildXp2pLiveUrl,
+  type CameraCommand,
+} from "../src/commands.js";
+
+// ---------------------------------------------------------------------------------------
+// Known-answer vectors (OpenSSL CLI, see header). Placeholder SALT/AES_KEY/AES_IV are the real
+// values at runtime; matching these vectors proves the module's constants are the right ones.
+// ---------------------------------------------------------------------------------------
+
+/** params="username=admin&page=1", mode=1, ts=1700000000 */
+const KAT_MODE1 = "UFZIdXV5eDhJWTRSMXU4b3ZZRlhJR0Z2d21kOGlkNEdVVTQ1c2k1eEtob2kyekQ4NHJmWEZ0WUljSE5NS1hONFg1ZVRERkFWTVk4ZUpNNHdncDZ5dU5IYTB6U2VOZVBkeXlMUFRYRENZa3FKaXRQM3BiYXUwTXVmQ013aTJlREo=";
+/** params="username=admin&page=1", mode=2, ts=1700000000 */
+const KAT_MODE2 =
+  "UFZIdXV5eDhJWTRSMXU4b3ZZRlhJRFJHM0RFUEttQkp0SXR4Q0J3dzR5eEJJSXBxZFZ2RlpzamVwRzJYOHNQZWNJRUFGQ09DeG9iOGMxMkFCQjVBS0ZBUmR3NzE3NGhqNXhxbFI3OHJ4U3dBOVpZVGZJamtCUFZsditORmRTb3c=";
+/** params="", mode=1, ts=1700000000 */
+const KAT_MODE1_EMPTY_PARAMS =
+  "VGlqVWd1Q3hFYXVhOGhmdmp0N2c3NnpLTkQvNHFRVnBaenVlU203KzhlMDNVeVV6SVJ4dG00L3hVQmFQcjh3d3FmeEhseE5yNThMekRIMFJvVHhYZ3ZKWVYwcmlqRi9MRU1yOVlrZEs5MG89";
+/** params="nickname=%E6%B5%B7%E9%A9%AC%E7%88%B8%E7%88%B8+cam&seq=07", mode=2, ts=1234567890 */
+const KAT_MODE2_ESCAPED =
+  "cXl0MCtvVjRuZkpnUHVCSDJjN3UyenFJNzVDblNRdnM5Z29NVFFaMDY0cEptTlRjMTdsamZkcXp4cEJ3RlJPNGhySWRzckRWRDU5ampraStOeXpIVjdCcWgxRHJqNXp2ZS9mRmJ6cjlrMEI4OFNqc0t0Mi9oNEU4SU9tRkk4S1hBYlRzSFdQYzNnUzhRUTJta0xrR3FGWVN5bThoSmV0bEJ4TW5tdW5pTTJBPQ==";
+
+const KAT_PARAMS = "username=admin&page=1";
+const KAT_ESCAPED_PARAMS = "nickname=%E6%B5%B7%E9%A9%AC%E7%88%B8%E7%88%B8+cam&seq=07";
+const KAT_TS = 1700000000;
+
+const STANDARD_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+// ---------------------------------------------------------------------------------------
+// Independent reference helpers (raw node:crypto, deliberately NOT using the module's functions).
+// ---------------------------------------------------------------------------------------
+
+function md5Hex(text: string): string {
+  return createHash("md5").update(text, "utf8").digest("hex");
+}
+
+/** Plaintext `body()` signs and encrypts. */
+function expectedPlain(params: string, mode: number, ts: number): string {
+  const core = `${params}&reqType=${mode}&timestamp=${ts}`;
+  return `${core}&sign=${md5Hex(core + SALT)}`;
+}
+
+function aes128CbcPkcs7EncryptRaw(plain: string): Buffer {
+  const cipher = createCipheriv("aes-128-cbc", AES_KEY, AES_IV);
+  return Buffer.concat([cipher.update(plain, "utf8"), cipher.final()]);
+}
+
+function aes128CbcPkcs7DecryptRaw(ct: Buffer): string {
+  const decipher = createDecipheriv("aes-128-cbc", AES_KEY, AES_IV);
+  return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
+}
+
+/** Peel the double Base64 by hand: outer -> inner text -> raw ciphertext bytes. */
+function unwrapDoubleBase64(outer: string): { inner: string; ct: Buffer } {
+  const inner = Buffer.from(outer, "base64").toString("utf8");
+  const ct = Buffer.from(inner, "base64");
+  return { inner, ct };
+}
+
+function assertKnownAnswer(outer: string, params: string, mode: 1 | 2, ts: number): void {
+  const plain = expectedPlain(params, mode, ts);
+  // Structure of the double encoding.
+  expect(outer).toMatch(STANDARD_BASE64);
+  expect(outer.length % 4).toBe(0);
+  const { inner, ct } = unwrapDoubleBase64(outer);
+  expect(inner).toMatch(STANDARD_BASE64);
+  expect(ct.length).toBeGreaterThan(0);
+  expect(ct.length % 16).toBe(0);
+  // Independent decryption of the KAT yields the signed plaintext.
+  expect(aes128CbcPkcs7DecryptRaw(ct)).toBe(plain);
+  // Independent encryption reproduces the exact bytes (so the KAT is not merely self-consistent).
+  expect(inner).toBe(aes128CbcPkcs7EncryptRaw(plain).toString("base64"));
+  // And the module produces exactly this output.
+  expect(postBody(params, mode, ts)).toBe(outer);
+}
+
+// =======================================================================================
+// crypto.ts
+// =======================================================================================
+
+describe("crypto constants (from libImageDecrypt.so)", () => {
+  it("SALT is 48 printable ASCII bytes", () => {
+    expect(SALT).toHaveLength(48);
+    expect(SALT).toMatch(/^[\x20-\x7e]+$/);
+    expect(Buffer.byteLength(SALT, "utf8")).toBe(48);
+  });
+
+  it("AES_KEY is the 16-byte AES-128 key", () => {
+    expect(AES_KEY).toHaveLength(16);
+    expect(AES_KEY.toString("utf8")).toBe("abcmdfgabcdefg88");
+  });
+
+  it("AES_IV is the fixed 16-byte IV", () => {
+    expect(AES_IV).toHaveLength(16);
+    expect(AES_IV.toString("utf8")).toBe("16-Bytes--String");
+  });
+});
+
+describe("serializeParams", () => {
+  it("joins k=v pairs with & and sorts keys deterministically", () => {
+    expect(serializeParams({ username: "admin", page: "1" })).toBe("page=1&username=admin");
+  });
+
+  it("is independent of insertion order", () => {
+    expect(serializeParams({ b: "2", a: "1", c: "3" })).toBe(serializeParams({ c: "3", a: "1", b: "2" }));
+    expect(serializeParams({ b: "2", a: "1", c: "3" })).toBe("a=1&b=2&c=3");
+  });
+
+  it("returns an empty string for an empty map (like ParameterEncodeUtil.a)", () => {
+    expect(serializeParams({})).toBe("");
+  });
+
+  it("encodes values with Java URLEncoder semantics (space -> +)", () => {
+    expect(serializeParams({ q: "a b&c=d?e#f/g+h%i" })).toBe("q=a+b%26c%3Dd%3Fe%23f%2Fg%2Bh%25i");
+  });
+
+  it("keeps exactly the characters java.net.URLEncoder keeps: A-Z a-z 0-9 . - * _", () => {
+    expect(serializeParams({ v: "safe-._*" })).toBe("v=safe-._*");
+  });
+
+  it("percent-encodes the characters encodeURIComponent would leave alone (! ' ( ) ~)", () => {
+    expect(serializeParams({ v: "!'()~" })).toBe("v=%21%27%28%29%7E");
+  });
+
+  it("encodes non-ASCII as uppercase UTF-8 percent-escapes", () => {
+    expect(serializeParams({ v: "é中😀" })).toBe("v=%C3%A9%E4%B8%AD%F0%9F%98%80");
+  });
+
+  it("does not encode keys (the app never encodes keys)", () => {
+    expect(serializeParams({ "k y": "v" })).toBe("k y=v");
+  });
+
+  it("throws URIError on lone surrogates", () => {
+    expect(() => serializeParams({ v: "\uD800" })).toThrow(URIError);
+  });
+});
+
+describe("postBody", () => {
+  it("matches the OpenSSL known-answer vector for mode 1", () => {
+    assertKnownAnswer(KAT_MODE1, KAT_PARAMS, 1, KAT_TS);
+  });
+
+  it("matches the OpenSSL known-answer vector for mode 2", () => {
+    assertKnownAnswer(KAT_MODE2, KAT_PARAMS, 2, KAT_TS);
+  });
+
+  it("matches the OpenSSL known-answer vector for empty params (core starts with '&reqType=')", () => {
+    assertKnownAnswer(KAT_MODE1_EMPTY_PARAMS, "", 1, KAT_TS);
+    expect(decryptPostBodyForTest(KAT_MODE1_EMPTY_PARAMS)).toMatch(/^&reqType=1&timestamp=1700000000&sign=[0-9a-f]{32}$/);
+  });
+
+  it("matches the OpenSSL known-answer vector with percent-escaped / '+' params", () => {
+    assertKnownAnswer(KAT_MODE2_ESCAPED, KAT_ESCAPED_PARAMS, 2, 1234567890);
+  });
+
+  it.each<[1 | 2]>([[1], [2]])("mode %i: double-Base64 decodes and AES-128-CBC decrypts to the signed plaintext", (mode) => {
+    const params = serializeParams({ username: "tester", password: "p w&d=", nickname: "海马爸比" });
+    const out = postBody(params, mode, KAT_TS);
+
+    const { inner, ct } = unwrapDoubleBase64(out);
+    expect(inner).not.toBe(out); // genuinely two layers
+    expect(ct.length % 16).toBe(0);
+    const plain = aes128CbcPkcs7DecryptRaw(ct);
+    expect(plain).toBe(expectedPlain(params, mode, KAT_TS));
+    expect(decryptPostBodyForTest(out)).toBe(plain);
+    expect(plain).toContain(`&reqType=${mode}&timestamp=${KAT_TS}&sign=`);
+  });
+
+  it("embeds sign = md5_hex_lower(core + SALT)", () => {
+    for (const mode of [1, 2] as const) {
+      const plain = decryptPostBodyForTest(postBody(KAT_PARAMS, mode, KAT_TS));
+      const core = `${KAT_PARAMS}&reqType=${mode}&timestamp=${KAT_TS}`;
+      const sign = md5Hex(core + SALT);
+      expect(sign).toMatch(/^[0-9a-f]{32}$/);
+      expect(plain).toBe(`${core}&sign=${sign}`);
+    }
+  });
+
+  it("mode 1 vs mode 2 differ only in reqType (and therefore in sign and ciphertext)", () => {
+    const p1 = decryptPostBodyForTest(postBody(KAT_PARAMS, 1, KAT_TS));
+    const p2 = decryptPostBodyForTest(postBody(KAT_PARAMS, 2, KAT_TS));
+    expect(p1).toContain("&reqType=1&");
+    expect(p2).toContain("&reqType=2&");
+    expect(p1).not.toBe(p2);
+    expect(p1.replace("reqType=1", "reqType=2").replace(/&sign=[0-9a-f]{32}$/, "")).toBe(
+      p2.replace(/&sign=[0-9a-f]{32}$/, ""),
+    );
+    expect(p1.match(/&sign=([0-9a-f]{32})$/)?.[1]).not.toBe(p2.match(/&sign=([0-9a-f]{32})$/)?.[1]);
+    expect(postBody(KAT_PARAMS, 1, KAT_TS)).not.toBe(postBody(KAT_PARAMS, 2, KAT_TS));
+  });
+
+  it("is deterministic for identical input and sensitive to tsOverride", () => {
+    expect(postBody(KAT_PARAMS, 1, KAT_TS)).toBe(postBody(KAT_PARAMS, 1, KAT_TS));
+    expect(postBody(KAT_PARAMS, 1, KAT_TS)).not.toBe(postBody(KAT_PARAMS, 1, KAT_TS + 1));
+    expect(decryptPostBodyForTest(postBody(KAT_PARAMS, 1, KAT_TS + 1))).toContain(`timestamp=${KAT_TS + 1}&`);
+  });
+
+  it("uses Math.floor(Date.now() / 1000) when tsOverride is omitted", () => {
+    const before = Math.floor(Date.now() / 1000);
+    const plain = decryptPostBodyForTest(postBody(KAT_PARAMS, 2));
+    const after = Math.floor(Date.now() / 1000);
+    const ts = Number(/&timestamp=(\d+)&/.exec(plain)?.[1]);
+    expect(ts).toBeGreaterThanOrEqual(before);
+    expect(ts).toBeLessThanOrEqual(after);
+    expect(plain).toBe(expectedPlain(KAT_PARAMS, 2, ts));
+  });
+
+  it("rejects modes other than 1 | 2", () => {
+    expect(() => postBody(KAT_PARAMS, 0 as 1, KAT_TS)).toThrow(RangeError);
+    expect(() => postBody(KAT_PARAMS, 3 as 2, KAT_TS)).toThrow(/mode must be 1 or 2/);
+  });
+});
+
+describe("decryptPostBodyForTest", () => {
+  it("round-trips postBody output for arbitrary params", () => {
+    for (const params of ["", "a=1", serializeParams({ x: "y z", n: "1" }), "k=%2Bv&junk"]) {
+      expect(decryptPostBodyForTest(postBody(params, 1, KAT_TS))).toBe(expectedPlain(params, 1, KAT_TS));
+    }
+  });
+
+  it("throws on a ciphertext whose length is not a block multiple", () => {
+    const inner = Buffer.alloc(20, 0x41).toString("base64"); // 20 bytes: not a multiple of 16
+    const tampered = Buffer.from(inner, "utf8").toString("base64");
+    expect(() => decryptPostBodyForTest(tampered)).toThrow();
+  });
+
+  it("does not return the original plaintext when inner bytes are corrupted", () => {
+    const { inner } = unwrapDoubleBase64(postBody(KAT_PARAMS, 1, KAT_TS));
+    const corrupted = (inner[0] === "A" ? "B" : "A") + inner.slice(1);
+    const tampered = Buffer.from(corrupted, "utf8").toString("base64");
+    const result = decryptPostBodyForTest(tampered);
+    expect(result).not.toBe(expectedPlain(KAT_PARAMS, 1, KAT_TS));
+  });
+});
+
+// =======================================================================================
+// commands.ts
+// =======================================================================================
+
+const PHONE = "13800000000";
+
+const ALL_COMMANDS: ReadonlyArray<readonly [CameraCommand, string]> = [
+  [{ type: "ptz", direction: "UP" }, `UYTKZ,UP,${PHONE}`],
+  [{ type: "ptz", direction: "DOWN" }, `UYTKZ,DOWN,${PHONE}`],
+  [{ type: "ptz", direction: "LEFT" }, `UYTKZ,LEFT,${PHONE}`],
+  [{ type: "ptz", direction: "RIGHT" }, `UYTKZ,RIGHT,${PHONE}`],
+  [{ type: "ptz_track", mode: 0 }, "PTZ_TRACK,0"],
+  [{ type: "ptz_track", mode: 1 }, "PTZ_TRACK,1"],
+  [{ type: "ptz_track", mode: 2 }, "PTZ_TRACK,2"],
+  [{ type: "night_vision", forceIr: false }, "FORCE_RGB,0"],
+  [{ type: "night_vision", forceIr: true }, "FORCE_RGB,1"],
+  [{ type: "cry_sensitivity", level: 0 }, "CRY_DETECT_SENSE,0"],
+  [{ type: "cry_sensitivity", level: 1 }, "CRY_DETECT_SENSE,1"],
+  [{ type: "cry_sensitivity", level: 2 }, "CRY_DETECT_SENSE,2"],
+  [{ type: "sleep_tracking", enabled: true }, "SLEEP_TRACKING,1"],
+  [{ type: "sleep_tracking", enabled: false }, "SLEEP_TRACKING,0"],
+  [{ type: "flip", axis: "horizontal", enabled: true }, "UISPC,3,1"],
+  [{ type: "flip", axis: "horizontal", enabled: false }, "UISPC,3,0"],
+  [{ type: "flip", axis: "vertical", enabled: true }, "UISPC,4,1"],
+  [{ type: "flip", axis: "vertical", enabled: false }, "UISPC,4,0"],
+  [{ type: "watermark", disabled: true }, "DISABLE_LOGO_DISP,1"],
+  [{ type: "watermark", disabled: false }, "DISABLE_LOGO_DISP,0"],
+  [{ type: "led", enabled: true }, "SET_LED,1"],
+  [{ type: "led", enabled: false }, "SET_LED,0"],
+];
+
+describe("buildCommandMessage", () => {
+  it.each(ALL_COMMANDS)("%j -> %s", (cmd, expected) => {
+    expect(buildCommandMessage(cmd, PHONE)).toBe(expected);
+  });
+
+  it("covers every CameraCommand variant", () => {
+    const types = new Set(ALL_COMMANDS.map(([cmd]) => cmd.type));
+    expect([...types].sort()).toEqual(["cry_sensitivity", "flip", "led", "night_vision", "ptz", "ptz_track", "sleep_tracking", "watermark"]);
+  });
+
+  it("only the ptz command embeds the phone", () => {
+    for (const [cmd, msg] of ALL_COMMANDS) {
+      expect(msg.includes(PHONE)).toBe(cmd.type === "ptz");
+    }
+  });
+});
+
+describe("buildXp2pCmdPayload", () => {
+  it("defaults to channel 0 and always appends ,phone (StreamUtils.getCmd)", () => {
+    expect(buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE)).toBe(
+      `action=user_define&channel=0&cmd=FORCE_RGB,1,${PHONE}`,
+    );
+    expect(DEFAULT_CHANNEL).toBe(0);
+  });
+
+  it("uses the given channel", () => {
+    expect(buildXp2pCmdPayload({ type: "cry_sensitivity", level: 2 }, PHONE, 2)).toBe(
+      `action=user_define&channel=2&cmd=CRY_DETECT_SENSE,2,${PHONE}`,
+    );
+  });
+
+  it("matches StreamUtils.getCmd literally, so ptz carries the phone twice (pinned behaviour)", () => {
+    expect(buildXp2pCmdPayload({ type: "ptz", direction: "LEFT" }, PHONE)).toBe(
+      `action=user_define&channel=0&cmd=UYTKZ,LEFT,${PHONE},${PHONE}`,
+    );
+  });
+
+  it.each(ALL_COMMANDS)("wraps %j exactly like getCmd(channel, buildCommandMessage(cmd, phone), phone)", (cmd) => {
+    for (const channel of [undefined, 0, 1, 2]) {
+      const payload = buildXp2pCmdPayload(cmd, PHONE, channel);
+      const ch = channel ?? 0;
+      expect(payload).toBe(`action=user_define&channel=${ch}&cmd=${buildCommandMessage(cmd, PHONE)},${PHONE}`);
+      expect(payload.endsWith(`,${PHONE}`)).toBe(true);
+      expect(payload.split("cmd=")).toHaveLength(2);
+    }
+  });
+
+  it("is pure ASCII / URL-safe enough to be used verbatim after the URL prefix", () => {
+    const payload = buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, "13800000000", 0);
+    expect(payload).toBe("action=user_define&channel=0&cmd=UYTKZ,UP,13800000000,13800000000");
+    expect(/^[\x21-\x7e]+$/.test(payload)).toBe(true);
+  });
+});
+
+describe("buildXp2pLiveUrl", () => {
+  it("defaults to quality super2k on channel 0 (StreamUtils.getStream)", () => {
+    expect(buildXp2pLiveUrl("DEVICE-ID-123")).toBe("ipc.flv?action=live&channel=0&quality=super2k&user_args=DEVICE-ID-123");
+    expect(DEFAULT_QUALITY).toBe("super2k");
+  });
+
+  it.each(["super2k", "super4k", "high", "standard"] as const)("supports quality %s", (quality) => {
+    expect(buildXp2pLiveUrl("DEV", quality, 1)).toBe(`ipc.flv?action=live&channel=1&quality=${quality}&user_args=DEV`);
+  });
+
+  it("passes channel and deviceId through verbatim (no encoding, like getStream)", () => {
+    expect(buildXp2pLiveUrl("a/b c", "high", 3)).toBe("ipc.flv?action=live&channel=3&quality=high&user_args=a/b c");
+  });
+});
