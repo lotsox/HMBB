@@ -63,6 +63,7 @@ const buffering = ref(false);
 const resolution = ref("");
 const muted = ref(true);
 const videoEl = ref<HTMLVideoElement | null>(null);
+const stageFrameEl = ref<HTMLElement | null>(null);
 
 let player: mpegts.Player | null = null;
 let connectSeq = 0;
@@ -308,6 +309,109 @@ watch(muted, value => {
   if (video) video.muted = value;
 });
 
+/* ------------------------------------------------------------------ */
+/* Fullscreen                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Which fullscreen implementation currently owns the picture:
+ *   standard        – W3C Fullscreen API on `.stage__frame`
+ *   webkit-container – legacy `webkitRequestFullscreen` on `.stage__frame` (older Safari)
+ *   webkit-video    – Safari's native `<video>` fullscreen (browser-owned controls)
+ */
+type FullscreenMode = "none" | "standard" | "webkit-container" | "webkit-video";
+
+/** Vendor-prefixed document API present in Safari ≤ 15.x (no `any`, keeps `vue-tsc` strict). */
+interface WebkitDocument {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitHTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitHTMLVideoElement {
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+  webkitDisplayingFullscreen?: boolean;
+}
+
+const fullscreenMode = ref<FullscreenMode>("none");
+const isFullscreen = computed(() => fullscreenMode.value !== "none");
+
+/** Derive the mode from the browser, never from our own bookkeeping, so Esc / native exits stay in sync. */
+function syncFullscreenState(): void {
+  const stage = stageFrameEl.value;
+  if (stage && document.fullscreenElement === stage) {
+    fullscreenMode.value = "standard";
+    return;
+  }
+  if (stage && (document as WebkitDocument).webkitFullscreenElement === stage) {
+    fullscreenMode.value = "webkit-container";
+    return;
+  }
+  if ((videoEl.value as WebkitHTMLVideoElement | null)?.webkitDisplayingFullscreen) {
+    fullscreenMode.value = "webkit-video";
+    return;
+  }
+  fullscreenMode.value = "none";
+}
+
+const FULLSCREEN_UNSUPPORTED_MESSAGE = "当前浏览器不支持全屏播放";
+const FULLSCREEN_ENTER_FAILED_MESSAGE = "无法进入全屏播放";
+
+/**
+ * Toggle fullscreen. Entering must run synchronously inside the user gesture
+ * (click / dblclick) — no `await` before the request is issued.
+ */
+async function toggleFullscreen(): Promise<void> {
+  const stage = stageFrameEl.value;
+  const video = videoEl.value as WebkitHTMLVideoElement | null;
+  const webkitDoc = document as WebkitDocument;
+
+  if (isFullscreen.value) {
+    try {
+      if (fullscreenMode.value === "standard" && document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (fullscreenMode.value === "webkit-container" && webkitDoc.webkitExitFullscreen) {
+        await webkitDoc.webkitExitFullscreen();
+      } else if (fullscreenMode.value === "webkit-video" && video?.webkitExitFullscreen) {
+        video.webkitExitFullscreen();
+      }
+    } catch {
+      // Exit is rejected when the browser already left fullscreen (Esc); state is resynced below.
+    }
+    syncFullscreenState();
+    return;
+  }
+
+  try {
+    if (stage?.requestFullscreen) {
+      await stage.requestFullscreen();
+      syncFullscreenState();
+      return;
+    }
+    const webkitRequest = (stage as WebkitHTMLElement | null)?.webkitRequestFullscreen;
+    if (stage && webkitRequest) {
+      await webkitRequest.call(stage);
+      syncFullscreenState();
+      return;
+    }
+    if (video?.webkitEnterFullscreen) {
+      // Safari native video fullscreen: the browser renders its own controls and fires
+      // `webkitbeginfullscreen` / `webkitendfullscreen` (both wired in the template), so the
+      // mode is set by those events rather than here.
+      video.webkitEnterFullscreen();
+      return;
+    }
+    toast.warning(FULLSCREEN_UNSUPPORTED_MESSAGE);
+  } catch {
+    syncFullscreenState();
+    toast.warning(FULLSCREEN_ENTER_FAILED_MESSAGE);
+  }
+}
+
 let suppressQualityConnect = false;
 let prepareSeq = 0;
 
@@ -363,6 +467,9 @@ onMounted(() => {
   clockTimer = window.setInterval(() => {
     clock.value = formatClock(new Date());
   }, 1000);
+  // Esc / F11 / native browser exit all funnel through these events — no keydown handling needed.
+  document.addEventListener("fullscreenchange", syncFullscreenState);
+  document.addEventListener("webkitfullscreenchange", syncFullscreenState);
   void prepareAndConnect();
 });
 
@@ -370,6 +477,8 @@ onBeforeUnmount(() => {
   prepareSeq++;
   connectSeq++;
   window.clearInterval(clockTimer);
+  document.removeEventListener("fullscreenchange", syncFullscreenState);
+  document.removeEventListener("webkitfullscreenchange", syncFullscreenState);
   teardownPlayer();
 });
 
@@ -390,6 +499,13 @@ const controls = reactive({
 
 const busy = reactive<Record<string, boolean>>({});
 const activeDir = ref<PtzDirection | null>(null);
+
+/**
+ * Bumped by `resetControls()` on every device switch / reconnect. `runControl` snapshots it so a
+ * command that settles late for a previously opened device can neither revert the optimistic
+ * values nor clear `busy[key]` that now belongs to the newly opened device's in-flight command.
+ */
+let controlEpoch = 0;
 
 const PTZ_LABEL: Record<PtzDirection, string> = { UP: "向上", DOWN: "向下", LEFT: "向左", RIGHT: "向右" };
 const PTZ_ICON: Record<PtzDirection, IconName> = {
@@ -412,6 +528,7 @@ const CRY_OPTIONS: ReadonlyArray<SegmentOption<CryLevel>> = [
 
 /** Drop every optimistic control value so another camera's state never leaks across devices. */
 function resetControls(): void {
+  controlEpoch++;
   controls.forceIr = false;
   controls.trackMode = 0;
   controls.cryLevel = 1;
@@ -445,6 +562,8 @@ function reportResult(res: { relayed: boolean; confirmed?: boolean; message?: st
 /**
  * Optimistically apply a control, revert + toast on gateway failure.
  * `busy[key]` disables the control while the command is in flight.
+ * Every post-await write is gated on `controlEpoch` so a response that lands after a device
+ * switch is ignored instead of rolling back the new device's controls.
  */
 async function runControl(
   key: string,
@@ -455,16 +574,19 @@ async function runControl(
 ): Promise<void> {
   if (!ensureControllable()) return;
   if (busy[key]) return;
+  const epoch = controlEpoch;
   busy[key] = true;
   apply();
   try {
     const res = await sendCommand(props.deviceId, command);
+    if (epoch !== controlEpoch) return;
     reportResult(res, successText);
   } catch (err) {
+    if (epoch !== controlEpoch) return;
     revert();
     toast.error(describeError(err));
   } finally {
-    busy[key] = false;
+    if (epoch === controlEpoch) busy[key] = false;
   }
 }
 
@@ -605,14 +727,18 @@ function setWatermark(enabled: boolean): void {
 async function movePtz(direction: PtzDirection): Promise<void> {
   if (!ensureControllable()) return;
   if (activeDir.value) return;
+  const epoch = controlEpoch;
   activeDir.value = direction;
   try {
     const res = await sendCommand(props.deviceId, { type: "ptz", direction });
-    reportResult(res, `云台 · ${PTZ_LABEL[direction]}`);
+    if (epoch === controlEpoch) reportResult(res, `云台 · ${PTZ_LABEL[direction]}`);
   } catch (err) {
-    toast.error(describeError(err));
+    if (epoch === controlEpoch) toast.error(describeError(err));
   } finally {
     window.setTimeout(() => {
+      // After a device switch `resetControls()` already cleared `activeDir`; don't clear a
+      // newer in-flight PTZ highlight that may have started on the new device.
+      if (epoch !== controlEpoch) return;
       activeDir.value = null;
     }, 350);
   }
@@ -645,7 +771,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
     <main class="live__layout">
       <!-- ---------- video stage ---------- -->
       <section class="card stage">
-        <div class="stage__frame">
+        <div ref="stageFrameEl" class="stage__frame">
           <video
             ref="videoEl"
             class="stage__video"
@@ -655,6 +781,9 @@ async function movePtz(direction: PtzDirection): Promise<void> {
             @playing="onVideoPlaying"
             @waiting="onVideoWaiting"
             @error="onVideoError"
+            @dblclick="toggleFullscreen"
+            @webkitbeginfullscreen="syncFullscreenState"
+            @webkitendfullscreen="syncFullscreenState"
           />
 
           <div v-if="IS_MOCK && view === 'playing'" class="stage__mock" aria-hidden="true">
@@ -723,6 +852,15 @@ async function movePtz(direction: PtzDirection): Promise<void> {
               @click="toggleMute"
             >
               <Icon :name="muted ? 'volume-x' : 'volume'" :size="18" />
+            </button>
+            <button
+              class="hud__btn"
+              type="button"
+              :aria-label="isFullscreen ? '退出全屏' : '全屏'"
+              :title="isFullscreen ? '退出全屏' : '全屏'"
+              @click="toggleFullscreen"
+            >
+              <Icon :name="isFullscreen ? 'minimize' : 'maximize'" :size="18" />
             </button>
           </div>
         </div>
@@ -931,6 +1069,18 @@ async function movePtz(direction: PtzDirection): Promise<void> {
   background: #000;
 }
 
+/* Container fullscreen (W3C + legacy WebKit): fill the screen, drop the 16:9 box and radius.
+   Inside it the <video> keeps `object-fit: contain`, and the HUD (absolute, z-index 2) stays
+   on top of the picture because the frame itself is the top-layer element. */
+.stage__frame:fullscreen,
+.stage__frame:-webkit-full-screen {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  border-radius: 0;
+  background: #000;
+}
+
 .stage__video {
   display: block;
   width: 100%;
@@ -995,6 +1145,7 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
 .hud {
   position: absolute;
+  z-index: 2;
   left: 0;
   right: 0;
   bottom: 0;
