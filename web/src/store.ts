@@ -12,28 +12,42 @@ export const devicesState = ref<LoadState>("idle");
 export const devicesError = ref<string | null>(null);
 
 let devicesRequest = 0;
+let devicesPromise: Promise<DeviceItem[]> | null = null;
 
-/** Fetch the device list (deduplicated while a request is in flight). */
-export async function loadDevices(force = false): Promise<DeviceItem[]> {
-  if (!force && devicesState.value === "ready") return devices.value;
-  if (!force && devicesState.value === "loading") return devices.value;
+/**
+ * Fetch the device list (deduplicated while a request is in flight). Callers that arrive
+ * during a load share the same promise, so `await loadDevices()` always means "metadata ready".
+ */
+export function loadDevices(force = false): Promise<DeviceItem[]> {
+  if (!force && devicesState.value === "ready") return Promise.resolve(devices.value);
+  if (!force && devicesPromise) return devicesPromise;
 
   const token = ++devicesRequest;
   devicesState.value = "loading";
   devicesError.value = null;
-  try {
-    const list = await listDevices();
-    if (token !== devicesRequest) return devices.value;
-    devices.value = list;
-    devicesState.value = "ready";
-    return list;
-  } catch (err) {
-    if (token === devicesRequest) {
-      devicesState.value = "error";
-      devicesError.value = describeError(err);
+
+  const request = (async (): Promise<DeviceItem[]> => {
+    try {
+      const list = await listDevices();
+      if (token !== devicesRequest) return devices.value;
+      devices.value = list;
+      devicesState.value = "ready";
+      return list;
+    } catch (err) {
+      if (token === devicesRequest) {
+        devicesState.value = "error";
+        devicesError.value = describeError(err);
+      }
+      throw err;
     }
-    throw err;
-  }
+  })();
+
+  devicesPromise = request;
+  const clear = (): void => {
+    if (devicesPromise === request) devicesPromise = null;
+  };
+  request.then(clear, clear);
+  return request;
 }
 
 export function findDevice(deviceId: string): DeviceItem | undefined {
