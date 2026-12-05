@@ -50,7 +50,7 @@ cd ../web && npm run build
 
 ## 实时视频与控制中继（路径 B，T0b 真机联调）
 
-由于腾讯云 IoT Video XP2P 未提供公开的桌面浏览器原生 SDK，网关通过回环地址 `RELAY_ORIGIN`（默认 `http://127.0.0.1:8788`）对接本地 ARM Android 中继（候选版本 `com.tencent.iot.video:video-link-android:2.4.54` / `xp2p-sdk:2.4.72`）：
+由于腾讯云 IoT Video XP2P 未提供公开的桌面浏览器原生 SDK，仓库内置了免手机/免模拟器的本地 ARM64 Bionic XP2P 中继（`relay-xp2p/`），通过回环地址 `RELAY_ORIGIN`（默认 `http://127.0.0.1:19001`）与网关对接（运行 `./relay-xp2p/start-relay.sh` 启动）：
 
 - **拉流代理**：网关向 `${RELAY_ORIGIN}/live` 发起请求（携带 `productId`、`deviceName`、`xp2pInfo`、`streamPath`），将 FLV 字节流透传给浏览器 `/live/:deviceId.flv`。
 - **控制指令**：网关向 `${RELAY_ORIGIN}/command` 发送 JSON `{ productId, deviceName, xp2pInfo, cmdPayload }`，中继通过 XP2P `action=user_define` 通道下发给摄像头。

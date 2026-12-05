@@ -44,7 +44,7 @@ const READONLY_MESSAGE = "当前为只读共享设备，无法远程控制";
 type View = "connecting" | "playing" | "paused" | "disconnected" | "error" | "unsupported";
 
 const RELAY_UNAVAILABLE_MESSAGE =
-  "本地视频中继未启动或不可达（默认 127.0.0.1:8788），请先启动 Android XP2P 中继后再试";
+  "本地视频中继未启动或不可达（默认 127.0.0.1:19001），请先启动本地 XP2P 中继（./relay-xp2p/start-relay.sh）后再试";
 
 const quality = ref<LiveQuality>("high");
 const qualityOptions = computed(() => qualityOptionsForDevice(device.value?.deviceType ?? ""));

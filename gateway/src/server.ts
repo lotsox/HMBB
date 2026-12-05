@@ -26,7 +26,7 @@ export const DEFAULT_HOST = "127.0.0.1";
 export interface BuildAppDeps {
   /** Injected for tests; defaults to the global `fetch`. */
   fetchFn?: typeof fetch;
-  /** Loopback XP2P relay origin, default `http://127.0.0.1:8788`. */
+  /** Loopback XP2P relay origin, default `http://127.0.0.1:19001`. */
   relayOrigin?: string;
   /** Official Simshine API origin, default {@link UPSTREAM_ORIGIN}. */
   upstreamOrigin?: string;

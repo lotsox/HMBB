@@ -7,7 +7,7 @@
 # into /tmp/hmbb_xp2p_lib at runtime.
 #
 # The container uses host networking and the Python process is bound strictly to
-# 127.0.0.1:8788.  All proxy variables are removed inside the container so XP2P
+# 127.0.0.1:19001.  All proxy variables are removed inside the container so XP2P
 # talks to the P2P network/loopback directly.
 set -euo pipefail
 
@@ -15,7 +15,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 
 RELAY_HOST="${RELAY_HOST:-127.0.0.1}"
-RELAY_PORT="${RELAY_PORT:-8788}"
+RELAY_PORT="${RELAY_PORT:-19001}"
 RELAY_MODE="${RELAY_MODE:-native}"
 RELAY_IMAGE="${RELAY_IMAGE:-hmbb-bionic-python:arm64}"
 RELAY_IDLE_TIMEOUT="${RELAY_IDLE_TIMEOUT:-300}"

@@ -50,7 +50,7 @@ from xp2p_native import (
 log = logging.getLogger("relay.http")
 
 RELAY_HOST_DEFAULT = "127.0.0.1"
-RELAY_PORT_DEFAULT = 8788
+RELAY_PORT_DEFAULT = 19001
 MAX_BODY = 64 * 1024
 STREAM_CHUNK = 16 * 1024
 UPSTREAM_TIMEOUT = 15.0

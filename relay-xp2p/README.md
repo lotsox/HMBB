@@ -23,7 +23,7 @@ in an error response.
 ./relay-xp2p/start-relay.sh
 
 # In another terminal:
-curl -fsS http://127.0.0.1:8788/health
+curl -fsS http://127.0.0.1:19001/health
 # {"ok": true, "mode": "native", "activeDevices": []}
 ```
 
@@ -36,7 +36,7 @@ Useful environment variables:
 
 | variable | default | meaning |
 |---|---|---|
-| `RELAY_PORT` | `8788` | bind port |
+| `RELAY_PORT` | `19001` | bind port |
 | `RELAY_HOST` | `127.0.0.1` | must stay loopback |
 | `RELAY_MODE` | `native` | `mock` is health-only, no native transport |
 | `RELAY_IDLE_TIMEOUT` | `300` | seconds before an unleased session is stopped |
@@ -63,7 +63,7 @@ binding, and log/error redaction.
 The live acceptance check is a real host-to-container request:
 
 ```bash
-curl -fsS http://127.0.0.1:8788/health
+curl -fsS http://127.0.0.1:19001/health
 ```
 
 ## Design notes

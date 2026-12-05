@@ -2,7 +2,7 @@
  * Loopback relay integration.
  *
  * The Android XP2P bridge runs on the same machine (`RELAY_ORIGIN`, default
- * `http://127.0.0.1:8788`) and is the only component that talks to the camera. The gateway
+ * `http://127.0.0.1:19001`) and is the only component that talks to the camera. The gateway
  * hands it the short-lived `xp2pInfo` ticket over loopback and streams the resulting FLV bytes
  * straight back to the browser.
  */
@@ -11,7 +11,7 @@ import { Readable } from "node:stream";
 import { buildXp2pLiveUrl, type QualityLevel } from "./commands.js";
 import type { DeviceItem, PlaybackGrant } from "./types.js";
 
-export const DEFAULT_RELAY_ORIGIN = "http://127.0.0.1:8788";
+export const DEFAULT_RELAY_ORIGIN = "http://127.0.0.1:19001";
 
 type FetchFn = typeof fetch;
 
