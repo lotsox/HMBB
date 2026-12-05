@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "tsx src/server.ts",
     "test": "vitest run",
+    "test:e2e": "vitest run test/e2e-flow.spec.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
