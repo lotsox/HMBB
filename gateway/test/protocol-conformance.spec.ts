@@ -889,4 +889,85 @@ describe("Session lifecycle guards", () => {
     expect(session.token).toBe("token-new");
     expect(session.tokenVersion).toBe(1);
   });
+
+  it("parses real APK stringified TencentDeviceData (`Online: 1|0`) and double-encoded P2PData (`Data._sys_xp2p_info.Value`)", async () => {
+    const session = new Session({
+      token: "tok-live",
+      userId: "88001",
+      phone: "13800138000",
+      displayName: "测试用户",
+      uniqueDevice: "uuid-1",
+    });
+
+    const fetchFn = async (input: string | URL): Promise<Response> => {
+      const pathname = new URL(typeof input === "string" ? input : input.toString()).pathname;
+      if (pathname === "/bind/bind/getDeviceByUserId") {
+        // Real DataBean has NO `online` field.
+        return jsonResponse({
+          is_success: 1,
+          data: [
+            {
+              deviceId: "DEV-ONLINE",
+              deviceName: "婴儿房",
+              p2pDeviceName: "P2P_ONLINE",
+              productId: "PROD_B4",
+              deviceType: 37,
+            },
+            {
+              deviceId: "DEV-OFFLINE",
+              deviceName: "客厅",
+              p2pDeviceName: "P2P_OFFLINE",
+              productId: "PROD_B4",
+              deviceType: 37,
+            },
+          ],
+        });
+      }
+      if (pathname === "/bind/bind/getTencentDeviceStatus") {
+        // Return Online=1 for first call, Online=0 for second call using real stringified JSON.
+        return jsonResponse({
+          is_success: 1,
+          data: JSON.stringify({
+            DeviceName: "P2P_ONLINE",
+            DevicePsk: "secret-psk",
+            EnableState: 1,
+            ExpireTime: 0,
+            LoginTime: 1700000000,
+            Online: 1,
+            RequestId: "req-status-1",
+          }),
+        });
+      }
+      if (pathname === "/bind/bind/getScP2pInfo") {
+        // Real P2PInfoData wraps Tencent DescribeDeviceData as a string containing stringified `Data`.
+        const innerData = JSON.stringify({
+          _sys_xp2p_info: {
+            LastUpdate: 1700000000,
+            Value: "XP2P_REAL_PROD_TICKET_V1",
+          },
+        });
+        return jsonResponse({
+          is_success: 1,
+          data: JSON.stringify({
+            Data: innerData,
+            RequestId: "req-p2p-1",
+          }),
+        });
+      }
+      throw new Error(`Unexpected path: ${pathname}`);
+    };
+
+    const client = new UpstreamClient({
+      fetchFn: fetchFn as typeof fetch,
+      nowFn: () => KAT_TS * 1_000,
+      baseUrl: UPSTREAM_ORIGIN,
+    });
+
+    const devices = await client.getDevices(session);
+    expect(devices).toHaveLength(2);
+    expect(devices[0]!.online).toBe(true);
+
+    const ticket = await client.getP2pInfo(session, devices[0]!);
+    expect(ticket).toBe("XP2P_REAL_PROD_TICKET_V1");
+  });
 });

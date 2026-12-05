@@ -187,14 +187,55 @@ function extractDeviceArray(body: JsonObject): unknown[] {
   return [];
 }
 
+/**
+ * Parses Simshine's wrapped Tencent Cloud JSON string payloads (`n.java:61,102`).
+ *
+ * The backend embeds Tencent Cloud responses inside `body.data` as a JSON string (and sometimes
+ * double-escaped with `"{...}"` inner objects, which the APK unescapes by stripping `\` and
+ * unquoting `"{` / `}"`). Returns a plain object when parseable, or `null` otherwise.
+ */
+function parseWrappedTencentJson(value: unknown): JsonObject | null {
+  const direct = asObject(value);
+  if (direct) return direct;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("{")) return null;
+
+  try {
+    const parsed = asObject(JSON.parse(trimmed));
+    if (parsed) return parsed;
+  } catch {
+    // Fall through to the APK's literal unescape sequence (`n.java:61,102`).
+  }
+
+  try {
+    const unescaped = trimmed
+      .replaceAll("\\", "")
+      .replaceAll('"{', "{")
+      .replaceAll('}"', "}");
+    return asObject(JSON.parse(unescaped));
+  } catch {
+    return null;
+  }
+}
+
 function readXp2pInfo(body: JsonObject): string | undefined {
-  const data = asObject(body.data);
-  if (!data) return undefined;
-  const sys = asObject(data._sys_xp2p_info);
-  const nested = sys ? asString(sys.value).trim() : "";
-  if (nested.length > 0) return nested;
-  const direct = asString(data.xp2pInfo ?? data.xp2p_info).trim();
-  if (direct.length > 0) return direct;
+  const outer = parseWrappedTencentJson(body.data);
+  if (!outer) return undefined;
+
+  // Real Tencent Cloud `DescribeDeviceData` wraps `_sys_xp2p_info` inside `Data` (capital D,
+  // often itself a JSON string) with `Value` (capital V): `P2PData.Data._sys_xp2p_info.Value`.
+  const inner = parseWrappedTencentJson(outer.Data ?? outer.data);
+  for (const container of [inner, outer]) {
+    if (!container) continue;
+    const sys = asObject(container._sys_xp2p_info);
+    if (sys) {
+      const value = asString(sys.Value ?? sys.value).trim();
+      if (value.length > 0) return value;
+    }
+    const direct = asString(container.xp2pInfo ?? container.xp2p_info).trim();
+    if (direct.length > 0) return direct;
+  }
   return undefined;
 }
 
@@ -445,10 +486,15 @@ export class UpstreamClient {
     );
     if (response.status !== 200) return false;
     const data = body.data;
+    // Real backend returns `TencentDeviceData` as a JSON string inside `body.data`, with PascalCase
+    // `Online: 1 | 0` (`n.java:97-111`, `TencentDeviceData.java:13`).
+    const obj = parseWrappedTencentJson(data);
+    if (obj) {
+      return toBoolean(obj.Online ?? obj.online ?? obj.isOnline ?? obj.status);
+    }
     if (typeof data === "boolean" || typeof data === "number" || typeof data === "string") {
       return toBoolean(data);
     }
-    const obj = asObject(data);
-    return toBoolean(obj?.online ?? obj?.isOnline ?? obj?.status);
+    return false;
   }
 }
