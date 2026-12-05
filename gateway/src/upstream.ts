@@ -42,6 +42,21 @@ export class UpstreamError extends Error {
   override readonly name = "UpstreamError";
 }
 
+function formatFetchError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const code = (cause as { code?: unknown }).code;
+    const message = (cause as { message?: unknown }).message;
+    const parts = [
+      typeof code === "string" && code.length > 0 ? code : "",
+      typeof message === "string" && message.length > 0 ? message : "",
+    ].filter(Boolean);
+    if (parts.length > 0) return `${error.message} (${parts.join(": ")})`;
+  }
+  return error.message;
+}
+
 /**
  * Upstream answered `500713`: the official session is gone and the browser must log in again.
  *
@@ -321,6 +336,7 @@ export class UpstreamClient {
     params: Record<string, string>,
     mode: 1 | 2,
     session?: Session,
+    retryOnNetworkError = false,
   ): Promise<{ response: Response; body: JsonObject }> {
     const headers: Record<string, string> = {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -342,16 +358,28 @@ export class UpstreamClient {
     const sentTokenVersion = session ? session.tokenVersion : 0;
 
     let response: Response;
-    try {
-      response = await this.fetchFn(new URL(path, this.baseUrl), {
-        method: "POST",
-        headers,
-        body,
-      });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new UpstreamError(`官方服务不可达：${detail}`);
+    const maxAttempts = retryOnNetworkError ? 2 : 1;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        response = await this.fetchFn(new URL(path, this.baseUrl), {
+          method: "POST",
+          headers,
+          body,
+        });
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (attempt < maxAttempts) {
+          await new Promise(resolve => setTimeout(resolve, 150));
+        }
+      }
     }
+    if (lastError !== undefined) {
+      throw new UpstreamError(`官方服务不可达：${formatFetchError(lastError)}`);
+    }
+    response = response!;
 
     const text = await response.text();
     let parsed: unknown = null;
@@ -502,7 +530,13 @@ export class UpstreamClient {
 
   /** `bind/bind/getDeviceByUserId` (mode 2), rebuilt through the strict browser whitelist. */
   async getDevices(session: Session): Promise<DeviceItem[]> {
-    const { response, body } = await this.call(DEVICE_LIST_PATH, { userId: session.userId }, 2, session);
+    const { response, body } = await this.call(
+      DEVICE_LIST_PATH,
+      { userId: session.userId },
+      2,
+      session,
+      true,
+    );
     if (response.status !== 200) {
       throw new UpstreamError(`获取设备列表失败（HTTP ${response.status}）`);
     }
@@ -552,6 +586,7 @@ export class UpstreamClient {
       },
       2,
       session,
+      true,
     );
     if (!isSuccessFlag(body.is_success)) {
       // Preserve the upstream business message instead of turning every failure into a generic
@@ -580,6 +615,7 @@ export class UpstreamClient {
       { deviceName: device.p2pDeviceName, productId: device.productId },
       2,
       session,
+      true,
     );
     if (response.status !== 200 || !isSuccessFlag(body.is_success)) return "unknown";
     const data = body.data;
