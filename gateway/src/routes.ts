@@ -6,7 +6,13 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import { buildXp2pCmdPayload, type CameraCommand, type PtzDirection, type QualityLevel } from "./commands.js";
+import {
+  buildCommandMessage,
+  buildXp2pCmdPayload,
+  type CameraCommand,
+  type PtzDirection,
+  type QualityLevel,
+} from "./commands.js";
 import {
   RelayError,
   fetchRelayLive,
@@ -63,8 +69,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * If the failing request was sent with a token version older than the session's current one, a
  * concurrent response already rotated the token: the session is still valid, so keep it and ask
- * the browser to retry. Otherwise the official session is genuinely gone: destroy it server-side
- * (so replaying the old `sid` can never work) and clear the cookie only when it is the same one.
+ * the browser to retry. The status is **409**, never `401`: the browser logs out on any `401`,
+ * which would end a perfectly healthy session. Otherwise the official session is genuinely gone:
+ * destroy it server-side (so replaying the old `sid` can never work) and clear the cookie only
+ * when it is the same one.
  */
 export function handleSessionExpired(
   error: SessionExpiredError,
@@ -74,9 +82,9 @@ export function handleSessionExpired(
   sessions: SessionStore,
 ): FastifyReply {
   if (error.sentTokenVersion < session.tokenVersion) {
-    return reply.code(401).send({
+    return reply.code(409).send({
       ok: false,
-      reason: "session_expired",
+      reason: "retry_required",
       message: "登录凭证已更新，请重试",
     });
   }
@@ -139,6 +147,36 @@ function deviceOrForbidden(
     return null;
   }
   return device;
+}
+
+/**
+ * Cold-session guard: a browser may open `/api/devices/:id/live` or POST `/command` directly
+ * after login (deep link / restored tab) without ever calling `GET /api/devices`. Fetch and cache
+ * the whitelist first so `deviceOrForbidden` cannot reject an owned device.
+ *
+ * Returns `false` after already sending the response (expiry or upstream error).
+ */
+async function ensureDevicesLoaded(
+  session: Session,
+  upstream: UpstreamClient,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  sessions: SessionStore,
+): Promise<boolean> {
+  if (session.hasLoadedDevices) return true;
+  try {
+    const devices = await upstream.getDevices(session);
+    session.cacheDevices(devices);
+    return true;
+  } catch (error) {
+    if (error instanceof SessionExpiredError) {
+      handleSessionExpired(error, session, request, reply, sessions);
+      return false;
+    }
+    const message = error instanceof Error ? error.message : "获取设备列表失败";
+    void reply.code(502).send({ ok: false, reason: "upstream_error", message });
+    return false;
+  }
 }
 
 export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): void {
@@ -298,6 +336,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       const session = requireSession(request, reply, sessions);
       if (!session) return reply;
 
+      if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
       const device = deviceOrForbidden(session, request.params.id, reply);
       if (!device) return reply;
 
@@ -357,9 +397,11 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         quality,
         expiresAt: nowFn() + PLAYBACK_GRANT_TTL_MS,
       };
-      session.setGrant(grant);
+      const grantId = session.setGrant(grant);
 
-      const streamUrl = `/live/${encodeURIComponent(device.deviceId)}.flv?quality=${encodeURIComponent(grant.quality)}`;
+      // Each tab gets its own opaque grant id, so two concurrent live views of the same camera
+      // can never overwrite each other's quality/ticket.
+      const streamUrl = `/live/${encodeURIComponent(device.deviceId)}.flv?grant=${encodeURIComponent(grantId)}&quality=${encodeURIComponent(grant.quality)}`;
       return reply.code(200).send({
         ok: true,
         mode: "tencent",
@@ -369,88 +411,99 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     },
   );
 
-  app.get<{ Params: { deviceId: string } }>("/live/:deviceId.flv", async (request, reply) => {
-    const session = requireSession(request, reply, sessions);
-    if (!session) return reply;
+  app.get<{ Params: { deviceId: string }; Querystring: { grant?: unknown } }>(
+    "/live/:deviceId.flv",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
 
-    const deviceId = request.params.deviceId;
-    const device = session.getDevice(deviceId);
-    if (!device) {
-      return reply.code(403).send({ ok: false, reason: "forbidden", message: "无权访问该设备" });
-    }
-
-    const grant = session.getValidGrant(deviceId);
-    if (!grant) {
-      return reply.code(403).send({
-        ok: false,
-        reason: "grant_expired",
-        message: "播放授权已过期，请重新获取直播地址",
-      });
-    }
-
-    const controller = new AbortController();
-    // `requireSession` looked the session up, but another request may have destroyed it
-    // concurrently (logout / 500713) before this handler registers its stream. Never register an
-    // orphaned stream on a dead session.
-    if (session.isDestroyed) {
-      controller.abort();
-      if (request.cookies?.[SID_COOKIE] === session.sid) {
-        reply.clearCookie(SID_COOKIE, { path: "/" });
+      const deviceId = request.params.deviceId;
+      const device = session.getDevice(deviceId);
+      if (!device) {
+        return reply.code(403).send({ ok: false, reason: "forbidden", message: "无权访问该设备" });
       }
-      return reply.code(401).send({
-        ok: false,
-        reason: "session_expired",
-        message: "登录已过期，请重新登录",
-      });
-    }
 
-    const unregister = session.registerStream(controller);
-    if (controller.signal.aborted) {
-      unregister();
-      if (request.cookies?.[SID_COOKIE] === session.sid) {
-        reply.clearCookie(SID_COOKIE, { path: "/" });
+      // A `?grant=` id is authoritative: it can only ever resolve to a grant minted for THIS
+      // device, so a second tab's grant for the same device cannot be mistaken for this one.
+      // Omitting it preserves the older single-tab behaviour (latest grant for the device).
+      const rawGrantId = request.query?.grant;
+      const grantId =
+        typeof rawGrantId === "string" && rawGrantId.length > 0 ? rawGrantId : undefined;
+      const grant = grantId
+        ? session.getGrantById(grantId, deviceId)
+        : session.getValidGrant(deviceId);
+      if (!grant) {
+        return reply.code(403).send({
+          ok: false,
+          reason: "grant_expired",
+          message: "播放授权已过期，请重新获取直播地址",
+        });
       }
-      return reply.code(401).send({
-        ok: false,
-        reason: "session_expired",
-        message: "登录已过期，请重新登录",
-      });
-    }
 
-    let cleaned = false;
-    const cleanup = (): void => {
-      if (cleaned) return;
-      cleaned = true;
-      unregister();
-    };
-    // Client disconnect must abort the relay fetch even while it is still connecting.
-    reply.raw.once("close", () => {
-      controller.abort();
-      cleanup();
-    });
+      const controller = new AbortController();
+      // `requireSession` looked the session up, but another request may have destroyed it
+      // concurrently (logout / 500713) before this handler registers its stream. Never register an
+      // orphaned stream on a dead session.
+      if (session.isDestroyed) {
+        controller.abort();
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
 
-    try {
-      const upstreamResponse = await fetchRelayLive(fetchFn, relayOrigin, grant, controller.signal);
-      const stream = toNodeReadable(upstreamResponse);
-
-      const contentType = upstreamResponse.headers.get("content-type") ?? "video/x-flv";
-      reply.header("Content-Type", contentType);
-      reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
-      reply.header("Pragma", "no-cache");
-
-      stream.once("close", cleanup);
-      stream.once("error", cleanup);
-
-      return reply.send(stream);
-    } catch (error) {
-      cleanup();
+      const unregister = session.registerStream(controller);
       if (controller.signal.aborted) {
-        return reply.code(499).send({ ok: false, reason: "client_closed" });
+        unregister();
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
       }
-      const message = error instanceof RelayError ? error.message : "本地视频中继不可用";
-      return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
-    }
-  });
+
+      let cleaned = false;
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        unregister();
+      };
+      // Client disconnect must abort the relay fetch even while it is still connecting.
+      reply.raw.once("close", () => {
+        controller.abort();
+        cleanup();
+      });
+
+      try {
+        const upstreamResponse = await fetchRelayLive(fetchFn, relayOrigin, grant, controller.signal);
+        const stream = toNodeReadable(upstreamResponse);
+
+        const contentType = upstreamResponse.headers.get("content-type") ?? "video/x-flv";
+        reply.header("Content-Type", contentType);
+        reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
+        reply.header("Pragma", "no-cache");
+
+        stream.once("close", cleanup);
+        stream.once("error", cleanup);
+
+        return reply.send(stream);
+      } catch (error) {
+        cleanup();
+        if (controller.signal.aborted) {
+          return reply.code(499).send({ ok: false, reason: "client_closed" });
+        }
+        const message = error instanceof RelayError ? error.message : "本地视频中继不可用";
+        return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
+      }
+    },
+  );
 
   /* --------------------------------------------------------------- command */
 
@@ -458,9 +511,18 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     const session = requireSession(request, reply, sessions);
     if (!session) return reply;
 
+    if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
     const device = deviceOrForbidden(session, request.params.id, reply);
     if (!device) return reply;
 
+    if (!device.canControl) {
+      return reply.code(403).send({
+        ok: false,
+        reason: "control_forbidden",
+        message: "当前共享权限不支持控制该设备",
+      });
+    }
     if (device.protocol !== "tencent") {
       return reply.code(422).send({
         ok: false,
@@ -497,13 +559,15 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       });
     }
 
-    const cmdPayload = buildXp2pCmdPayload(request.body, session.phone);
+    const rawCommand = buildCommandMessage(request.body, session.phone);
+    const cmdPayload = buildXp2pCmdPayload(request.body, session.phone, device.deviceId);
     try {
       const relayed = await sendRelayCommand(fetchFn, relayOrigin, {
         productId: device.productId,
         p2pDeviceName: device.p2pDeviceName,
         xp2pInfo,
         cmdPayload,
+        rawCommand,
       });
       if (!relayed) {
         return reply.code(503).send({
@@ -512,7 +576,12 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
           message: "本地中继未就绪，指令未送达",
         });
       }
-      return reply.code(200).send({ ok: true, relayed: true });
+      return reply.code(200).send({
+        ok: true,
+        relayed: true,
+        confirmed: false,
+        message: "指令已转发至本地中继（待设备确认）",
+      });
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return reply.code(503).send({

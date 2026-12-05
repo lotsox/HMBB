@@ -18,6 +18,9 @@ export type FlipAxis = "horizontal" | "vertical";
 /** Streaming protocol used by a camera. */
 export type Protocol = "tencent" | "tutk" | "unknown";
 
+/** Tri-state online flag; `unknown` when the status endpoint could not be queried. */
+export type OnlineStatus = "online" | "offline" | "unknown";
+
 /**
  * Strict whitelist of the fields exposed for a camera. Keep this in sync with
  * `web/src/types.ts` -- never add raw upstream fields here.
@@ -27,9 +30,12 @@ export interface DeviceItem {
   deviceName: string;
   p2pDeviceName: string;
   online: boolean;
+  onlineStatus: OnlineStatus;
   deviceType: string;
   productId: string;
   protocol: Protocol;
+  /** False only for a shared device whose `permissionControl` is explicitly disabled. */
+  canControl: boolean;
 }
 
 /** Credentials obtained from the official Simshine login endpoint, kept in server memory only. */
@@ -57,7 +63,13 @@ export interface PlaybackGrant {
 }
 
 /** Allowed quality levels, re-exported for route validation. */
-export const QUALITY_LEVELS: readonly QualityLevel[] = ["super2k", "super4k", "high", "standard"];
+export const QUALITY_LEVELS: readonly QualityLevel[] = [
+  "super2k",
+  "super3k",
+  "super4k",
+  "high",
+  "standard",
+];
 
 /** Browser-facing quality alias, matching `web/src/types.ts`. */
 export type LiveQuality = QualityLevel;
@@ -83,7 +95,9 @@ export type LiveResponse = LiveTencentResponse | LiveTutkResponse;
 export interface CommandOkResponse {
   ok: true;
   relayed: boolean;
-  message?: string;
+  /** The relay only forwards; the device has not acknowledged the command yet. */
+  confirmed: boolean;
+  message: string;
 }
 
 export interface SessionInfo {

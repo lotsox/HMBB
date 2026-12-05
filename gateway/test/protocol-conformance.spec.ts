@@ -50,9 +50,11 @@ const DEVICE: DeviceItem = {
   deviceName: "设备",
   p2pDeviceName: "P2P",
   online: true,
+  onlineStatus: "online",
   deviceType: "30",
   productId: "PROD",
   protocol: "tencent",
+  canControl: true,
 };
 
 function credentials(overrides: Partial<UpstreamCredentials> = {}): UpstreamCredentials {
@@ -747,10 +749,11 @@ describe("500713 edge cases", () => {
     firstReply.resolve({ status: 200, body: { is_success: 500713 } });
     const staleResponse = await stale;
 
-    expect(staleResponse.statusCode).toBe(401);
+    // A stale expiry must ask the browser to retry with a 409, never a 401 (which logs it out).
+    expect(staleResponse.statusCode).toBe(409);
     expect(staleResponse.json()).toEqual({
       ok: false,
-      reason: "session_expired",
+      reason: "retry_required",
       message: "登录凭证已更新，请重试",
     });
     // Stale expiry must not clear the cookie or destroy the rotated session.
@@ -774,6 +777,13 @@ describe("Session lifecycle guards", () => {
     expect(session.updateToken("   ")).toBe(false);
 
     expect(session.updateToken("token-v1", 0)).toBe(true);
+    expect(session.token).toBe("token-v1");
+    expect(session.tokenVersion).toBe(1);
+
+    // Same-token responses (e.g. two concurrent calls carrying the same header) are NOT
+    // rotations: they must not bump the version and turn a genuine rotation stale.
+    expect(session.updateToken("token-v1", 1)).toBe(false);
+    expect(session.updateToken("  token-v1  ", 1)).toBe(false);
     expect(session.token).toBe("token-v1");
     expect(session.tokenVersion).toBe(1);
 
@@ -824,6 +834,51 @@ describe("Session lifecycle guards", () => {
 
     session.cacheDevices([DEVICE]);
     expect(session.listDevices()).toEqual([]);
+  });
+
+  it("tracks whether the device whitelist has ever been loaded", () => {
+    const session = new Session(credentials());
+    expect(session.hasLoadedDevices).toBe(false);
+    session.cacheDevices([DEVICE]);
+    expect(session.hasLoadedDevices).toBe(true);
+
+    const alias = new Session(credentials());
+    expect(alias.hasLoadedDevices).toBe(false);
+    alias.setDevices([DEVICE]);
+    expect(alias.hasLoadedDevices).toBe(true);
+  });
+
+  it("isolates concurrent grants by grantId, device and expiry", () => {
+    const clock = { value: 1_000 };
+    const session = new Session(credentials(), { nowFn: () => clock.value });
+    const grant = (xp2pInfo: string, expiresAt: number): PlaybackGrant => ({
+      deviceId: "DEV",
+      xp2pInfo,
+      productId: "PROD",
+      p2pDeviceName: "P2P",
+      quality: "high",
+      expiresAt,
+    });
+
+    const firstId = session.setGrant(grant("ticket-1", 61_000));
+    const secondId = session.setGrant(grant("ticket-2", 62_000));
+    expect(firstId).toMatch(/^[0-9a-f]{32}$/);
+    expect(secondId).toMatch(/^[0-9a-f]{32}$/);
+    expect(firstId).not.toBe(secondId);
+
+    // Both tabs keep their own grant; the fallback points at the most recent one.
+    expect(session.getGrantById(firstId, "DEV")?.xp2pInfo).toBe("ticket-1");
+    expect(session.getGrantById(secondId, "DEV")?.xp2pInfo).toBe("ticket-2");
+    expect(session.getValidGrant("DEV")?.xp2pInfo).toBe("ticket-2");
+    expect(session.getGrantById(firstId, "OTHER-DEVICE")).toBeUndefined();
+
+    clock.value = 61_000;
+    expect(session.getGrantById(firstId, "DEV")).toBeUndefined();
+    expect(session.getGrantById(secondId, "DEV")?.xp2pInfo).toBe("ticket-2");
+
+    clock.value = 62_000;
+    expect(session.getGrantById(secondId, "DEV")).toBeUndefined();
+    expect(session.getValidGrant("DEV")).toBeUndefined();
   });
 
   it("ignores a late in-flight token response after destroy", async () => {
@@ -969,5 +1024,54 @@ describe("Session lifecycle guards", () => {
 
     const ticket = await client.getP2pInfo(session, devices[0]!);
     expect(ticket).toBe("XP2P_REAL_PROD_TICKET_V1");
+  });
+
+  it("preserves the upstream business message when getP2pInfo fails", async () => {
+    const session = new Session(credentials());
+    const fetchFn = async (): Promise<Response> =>
+      jsonResponse({ is_success: 0, msg: "设备当前不在线" });
+    const client = new UpstreamClient({
+      fetchFn: fetchFn as typeof fetch,
+      nowFn: () => KAT_TS * 1_000,
+      baseUrl: UPSTREAM_ORIGIN,
+    });
+
+    await expect(client.getP2pInfo(session, DEVICE)).rejects.toThrow("设备当前不在线");
+  });
+
+  it("reads data.userName first and rejects credentials missing token/userId", async () => {
+    const fetchFn = async (): Promise<Response> =>
+      jsonResponse(
+        { is_success: 1, data: { userId: USER_ID, userName: "登录用户名", nickname: "昵称" } },
+        200,
+        { token: "login-token" },
+      );
+    const client = new UpstreamClient({
+      fetchFn: fetchFn as typeof fetch,
+      nowFn: () => KAT_TS * 1_000,
+      baseUrl: UPSTREAM_ORIGIN,
+    });
+
+    const ok = await client.login(PHONE, PASSWORD);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.credentials.displayName).toBe("登录用户名");
+      expect(ok.credentials.token).toBe("login-token");
+      expect(ok.credentials.userId).toBe(USER_ID);
+    }
+
+    const noTokenClient = new UpstreamClient({
+      fetchFn: (async (): Promise<Response> =>
+        jsonResponse({
+          is_success: 1,
+          data: { userId: USER_ID, userName: "无令牌" },
+        })) as typeof fetch,
+      nowFn: () => KAT_TS * 1_000,
+      baseUrl: UPSTREAM_ORIGIN,
+    });
+    await expect(noTokenClient.login(PHONE, PASSWORD)).resolves.toMatchObject({
+      ok: false,
+      reason: "invalid_credentials",
+    });
   });
 });

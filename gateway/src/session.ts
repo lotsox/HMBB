@@ -40,8 +40,12 @@ export class Session {
 
   /** Device whitelist the account is allowed to access (`deviceId -> DeviceItem`). */
   private readonly devices = new Map<string, DeviceItem>();
-  /** Active, unexpired playback grants (`deviceId -> grant`). */
+  /** True once the upstream device whitelist has been fetched for this login. */
+  hasLoadedDevices = false;
+  /** Active, unexpired playback grants keyed by their unique `grantId`. */
   private readonly grants = new Map<string, PlaybackGrant>();
+  /** Latest grant per device, used only when `/live/...` omits `?grant=`. */
+  private readonly latestGrantIds = new Map<string, string>();
   /** AbortControllers for every open FLV relay stream owned by this session. */
   readonly activeStreams = new Set<AbortController>();
 
@@ -85,15 +89,21 @@ export class Session {
    */
   updateToken(nextToken: string | null | undefined, expectedVersion?: number): boolean {
     if (this._destroyed) return false;
-    if (typeof nextToken !== "string" || nextToken.trim().length === 0) return false;
+    if (typeof nextToken !== "string") return false;
+    const trimmed = nextToken.trim();
+    if (trimmed.length === 0) return false;
     if (expectedVersion !== undefined && expectedVersion < this._tokenVersion) return false;
-    this.token = nextToken;
+    // A concurrent response carrying the SAME token is not a rotation: bumping the version here
+    // would make a genuinely rotated token look stale and get rejected by a later response.
+    if (trimmed === this.token) return false;
+    this.token = trimmed;
     this._tokenVersion += 1;
     return true;
   }
 
   /** Replaces the cached device whitelist. No-op after {@link destroy}. */
   cacheDevices(devices: readonly DeviceItem[]): void {
+    this.hasLoadedDevices = true;
     if (this._destroyed) return;
     this.devices.clear();
     for (const device of devices) this.devices.set(device.deviceId, device);
@@ -116,17 +126,51 @@ export class Session {
     return this.devices.has(deviceId);
   }
 
-  setGrant(grant: PlaybackGrant): void {
-    if (this._destroyed) return;
-    this.grants.set(grant.deviceId, grant);
+  /**
+   * Stores a playback grant under a fresh random `grantId` and returns that id.
+   *
+   * Grants are never keyed by device: two tabs may request the same camera concurrently and each
+   * keeps its own quality/ticket until it expires. The latest grant per device is also remembered
+   * as a fallback for `/live/:deviceId.flv` requests that omit `?grant=`.
+   */
+  setGrant(grant: PlaybackGrant): string {
+    if (this._destroyed) return "";
+    const grantId = randomBytes(16).toString("hex");
+    this.grants.set(grantId, grant);
+    this.latestGrantIds.set(grant.deviceId, grantId);
+    return grantId;
   }
 
-  /** Returns the grant only while it is still valid; expired grants are dropped. */
-  getValidGrant(deviceId: string): PlaybackGrant | undefined {
-    const grant = this.grants.get(deviceId);
+  /**
+   * Returns a grant only while it is valid, still belongs to `deviceId`, and has not expired.
+   *
+   * The device check is what isolates concurrent tabs: a grant minted for one device can never be
+   * replayed against another device of the same account.
+   */
+  getGrantById(grantId: string, deviceId: string): PlaybackGrant | undefined {
+    const grant = this.grants.get(grantId);
     if (!grant) return undefined;
+    if (grant.deviceId !== deviceId) return undefined;
     if (this.nowFn() >= grant.expiresAt) {
-      this.grants.delete(deviceId);
+      this.grants.delete(grantId);
+      if (this.latestGrantIds.get(deviceId) === grantId) this.latestGrantIds.delete(deviceId);
+      return undefined;
+    }
+    return grant;
+  }
+
+  /** Returns the latest grant for a device only while it is still valid. */
+  getValidGrant(deviceId: string): PlaybackGrant | undefined {
+    const grantId = this.latestGrantIds.get(deviceId);
+    if (!grantId) return undefined;
+    const grant = this.grants.get(grantId);
+    if (!grant) {
+      this.latestGrantIds.delete(deviceId);
+      return undefined;
+    }
+    if (this.nowFn() >= grant.expiresAt) {
+      this.grants.delete(grantId);
+      this.latestGrantIds.delete(deviceId);
       return undefined;
     }
     return grant;
@@ -168,6 +212,7 @@ export class Session {
   destroy(): void {
     this._destroyed = true;
     this.grants.clear();
+    this.latestGrantIds.clear();
     this.abortAllStreams();
   }
 

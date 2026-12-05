@@ -34,6 +34,7 @@ interface FakeWorld {
   p2pTicket: string | undefined;
   p2pStatus: number;
   statusOnline: boolean;
+  statusStatus: number;
   relayLive: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
   relayCommand: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
 }
@@ -119,6 +120,7 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
     p2pTicket: "XP2P-TICKET-abc123",
     p2pStatus: 200,
     statusOnline: true,
+    statusStatus: 200,
     relayLive: () =>
       new Response(new Uint8Array([0x46, 0x4c, 0x56, 0x01]), {
         status: 200,
@@ -166,7 +168,10 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
             world.p2pStatus,
           );
         case "/bind/bind/getTencentDeviceStatus":
-          return jsonResponse({ is_success: 1, data: { online: world.statusOnline } });
+          return jsonResponse(
+            { is_success: 1, data: { online: world.statusOnline } },
+            world.statusStatus,
+          );
         default:
           return jsonResponse({ is_success: 0, msg: "unknown path" }, 404);
       }
@@ -241,13 +246,19 @@ async function loadDevices(h: Harness, cookie: string): Promise<void> {
   expect(response.statusCode).toBe(200);
 }
 
-async function unlockLive(h: Harness, cookie: string, deviceId = "DEV-TENCENT", quality = "high"): Promise<void> {
+async function unlockLive(
+  h: Harness,
+  cookie: string,
+  deviceId = "DEV-TENCENT",
+  quality = "high",
+): Promise<string> {
   const response = await h.app.inject({
     method: "GET",
     url: `/api/devices/${encodeURIComponent(deviceId)}/live?quality=${quality}`,
     headers: { cookie },
   });
   expect(response.statusCode).toBe(200);
+  return (response.json() as { streamUrl: string }).streamUrl;
 }
 
 function decodeEncrypted(body: string): Record<string, string> {
@@ -388,6 +399,83 @@ describe("POST /api/auth/login", () => {
     });
   });
 
+  it("maps APK login business codes 500612-500615 and 509698 to specific messages", async () => {
+    const cases: ReadonlyArray<[string, string]> = [
+      ["500612", "该手机号尚未注册"],
+      ["500613", "手机号或密码错误"],
+      ["500614", "账号已被限制登录"],
+      ["500615", "账号尚未激活"],
+    ];
+
+    for (const [code, message] of cases) {
+      const h = await setup();
+      h.world.login.body = { is_success: code, msg: "ignored upstream message" };
+      const response = await h.app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { phone: PHONE, pwd: PASSWORD },
+      });
+      expect(response.statusCode).toBe(401);
+      expect(response.json()).toEqual({ ok: false, reason: "invalid_credentials", message });
+      expect(response.headers["set-cookie"]).toBeUndefined();
+    }
+
+    const h = await setup();
+    h.world.login.body = { is_success: 0, code: "509698", msg: "账号存在安全风险，请稍后再试" };
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "invalid_credentials",
+      message: "账号存在安全风险，请稍后再试",
+    });
+  });
+
+  it("prefers data.userName for displayName (LoginDataBean.userName)", async () => {
+    const h = await setup();
+    h.world.login.body = {
+      is_success: 1,
+      data: { userId: USER_ID, userName: "用户名", nickname: "昵称", phone: "13900139000" },
+    };
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true, displayName: "用户名" });
+  });
+
+  it("refuses to create a session when token or userId is missing", async () => {
+    const h = await setup();
+    h.world.login.tokenHeader = null;
+    h.world.login.body = { is_success: 1, data: { userId: USER_ID, userName: "无令牌" } };
+    const noToken = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+    expect(noToken.statusCode).toBe(401);
+    expect(noToken.json()).toMatchObject({ ok: false, reason: "invalid_credentials" });
+    expect(noToken.headers["set-cookie"]).toBeUndefined();
+
+    h.world.login.tokenHeader = INITIAL_TOKEN;
+    h.world.login.body = { is_success: 1, data: { userName: "无用户" } };
+    const noUserId = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: PHONE, pwd: PASSWORD },
+    });
+    expect(noUserId.statusCode).toBe(401);
+    expect(noUserId.json()).toMatchObject({ ok: false, reason: "invalid_credentials" });
+    expect(noUserId.headers["set-cookie"]).toBeUndefined();
+  });
+
   it("rotates the upstream token when a response header carries a new one", async () => {
     const h = await setup();
     const { cookie } = await login(h);
@@ -447,15 +535,39 @@ describe("GET /api/devices", () => {
       deviceName: "婴儿房",
       p2pDeviceName: "P2P-TENCENT",
       online: true,
+      onlineStatus: "online",
       deviceType: "30",
       productId: "PROD-TENCENT",
       protocol: "tencent",
+      canControl: true,
     });
     expect(Object.keys(body.devices[0]).sort()).toEqual(
-      ["deviceId", "deviceName", "online", "p2pDeviceName", "productId", "protocol", "deviceType"].sort(),
+      [
+        "canControl",
+        "deviceId",
+        "deviceName",
+        "online",
+        "onlineStatus",
+        "p2pDeviceName",
+        "productId",
+        "protocol",
+        "deviceType",
+      ].sort(),
     );
-    expect(body.devices[1]).toMatchObject({ deviceId: "DEV-TUTK", protocol: "tutk", online: true });
-    expect(body.devices[2]).toMatchObject({ deviceId: "DEV-OFFLINE", protocol: "tencent", online: false });
+    expect(body.devices[1]).toMatchObject({
+      deviceId: "DEV-TUTK",
+      protocol: "tutk",
+      online: true,
+      onlineStatus: "online",
+      canControl: true,
+    });
+    expect(body.devices[2]).toMatchObject({
+      deviceId: "DEV-OFFLINE",
+      protocol: "tencent",
+      online: false,
+      onlineStatus: "offline",
+      canControl: true,
+    });
     expect(body.devices[3]).toMatchObject({ deviceId: "DEV-MISSING", protocol: "tencent" });
 
     // Explicitly assert upstream secrets / unknown fields are stripped.
@@ -502,9 +614,9 @@ describe("GET /api/devices", () => {
 
     const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
     expect(response.statusCode).toBe(200);
-    const body = response.json() as { devices: Array<{ online: boolean; protocol: string }> };
+    const body = response.json() as { devices: Array<{ online: boolean; onlineStatus: string; protocol: string }> };
     expect(body.devices).toHaveLength(1);
-    expect(body.devices[0]).toMatchObject({ online: true, protocol: "tencent" });
+    expect(body.devices[0]).toMatchObject({ online: true, onlineStatus: "online", protocol: "tencent" });
 
     const statusCall = upstreamCalls(h.world, "/bind/bind/getTencentDeviceStatus")[0];
     expect(statusCall).toBeDefined();
@@ -512,6 +624,80 @@ describe("GET /api/devices", () => {
       deviceName: "P2P-NO-STATUS",
       productId: "PROD-NO-STATUS",
     });
+  });
+
+  it("marks Tencent devices onlineStatus unknown when the status endpoint fails", async () => {
+    const h = await setup();
+    h.world.statusStatus = 500;
+    h.world.devices.body = {
+      is_success: 1,
+      data: [
+        {
+          deviceId: "DEV-STATUS-ERROR",
+          deviceName: "状态失败",
+          p2pDeviceName: "P2P-STATUS-ERROR",
+          deviceType: "33",
+          productId: "PROD-STATUS-ERROR",
+        },
+      ],
+    };
+    const { cookie } = await login(h);
+
+    const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { devices: Array<{ online: boolean; onlineStatus: string }> };
+    expect(body.devices[0]).toMatchObject({ online: false, onlineStatus: "unknown" });
+  });
+
+  it("exposes canControl=false only for shared devices with permissionControl disabled", async () => {
+    const h = await setup();
+    h.world.devices.body = {
+      is_success: 1,
+      data: [
+        {
+          deviceId: "DEV-SHARED-DENIED",
+          deviceName: "共享受限",
+          p2pDeviceName: "P2P-SHARED-DENIED",
+          online: 1,
+          deviceType: "30",
+          productId: "PROD-SHARED-DENIED",
+          shareStatus: 1,
+          permissionControl: "0",
+          deviceSecrect: "MUST-NOT-LEAK",
+        },
+        {
+          deviceId: "DEV-SHARED-ALLOWED",
+          deviceName: "共享可控",
+          p2pDeviceName: "P2P-SHARED-ALLOWED",
+          online: 1,
+          deviceType: "30",
+          productId: "PROD-SHARED-ALLOWED",
+          shareStatus: 1,
+          permissionControl: "1",
+        },
+        {
+          deviceId: "DEV-OWN-DENIED-FLAG",
+          deviceName: "自有设备",
+          p2pDeviceName: "P2P-OWN",
+          online: 1,
+          deviceType: "30",
+          productId: "PROD-OWN",
+          permissionControl: "0",
+        },
+      ],
+    };
+    const { cookie } = await login(h);
+
+    const response = await h.app.inject({ method: "GET", url: "/api/devices", headers: { cookie } });
+    expect(response.statusCode).toBe(200);
+    const body = response.json() as { devices: Array<Record<string, unknown>> };
+    expect(body.devices.map(device => [device.deviceId, device.canControl])).toEqual([
+      ["DEV-SHARED-DENIED", false],
+      ["DEV-SHARED-ALLOWED", true],
+      ["DEV-OWN-DENIED-FLAG", true],
+    ]);
+    expect(JSON.stringify(body.devices)).not.toContain("MUST-NOT-LEAK");
+    for (const device of body.devices) expect(device).not.toHaveProperty("permissionControl");
   });
 });
 
@@ -533,12 +719,12 @@ describe("GET /api/devices/:id/live", () => {
 
     expect(response.statusCode).toBe(200);
     const body = response.json() as { ok: true; mode: string; streamUrl: string; expiresIn: number };
-    expect(body).toEqual({
-      ok: true,
-      mode: "tencent",
-      streamUrl: "/live/DEV-TENCENT.flv?quality=high",
-      expiresIn: 60,
-    });
+    expect(body.ok).toBe(true);
+    expect(body.mode).toBe("tencent");
+    expect(body.expiresIn).toBe(60);
+    expect(body.streamUrl).toMatch(
+      /^\/live\/DEV-TENCENT\.flv\?grant=[0-9a-f]{32}&quality=high$/,
+    );
     expect(response.body).not.toContain("XP2P-TICKET");
     expect(response.body).not.toContain("xp2pInfo");
     expect(response.body).not.toContain("SECRET");
@@ -564,6 +750,76 @@ describe("GET /api/devices/:id/live", () => {
     });
     expect(response.statusCode).toBe(200);
     expect((response.json() as { streamUrl: string }).streamUrl).toContain("quality=high");
+  });
+
+  it("lazily loads devices on a cold session before authorizing live", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    expect(upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")).toHaveLength(0);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live?quality=high",
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")).toHaveLength(1);
+    expect((response.json() as { streamUrl: string }).streamUrl).toContain("/live/DEV-TENCENT.flv?grant=");
+  });
+
+  it("accepts the baby3 super3k quality", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live?quality=super3k",
+      headers: { cookie },
+    });
+    expect(response.statusCode).toBe(200);
+    expect((response.json() as { streamUrl: string }).streamUrl).toContain("quality=super3k");
+  });
+
+  it("keeps concurrent grants for the same device isolated by grantId", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const highUrl = await unlockLive(h, cookie, "DEV-TENCENT", "high");
+    const standardUrl = await unlockLive(h, cookie, "DEV-TENCENT", "standard");
+    expect(highUrl).not.toBe(standardUrl);
+
+    // The first tab still resolves to its own quality even though tab 2 minted a newer grant.
+    const first = await h.app.inject({ method: "GET", url: highUrl, headers: { cookie } });
+    expect(first.statusCode).toBe(200);
+    const second = await h.app.inject({ method: "GET", url: standardUrl, headers: { cookie } });
+    expect(second.statusCode).toBe(200);
+
+    const streamPaths = relayCalls(h.world, "/live").map(call => call.url.searchParams.get("streamPath"));
+    expect(streamPaths).toEqual([
+      "ipc.flv?action=live&channel=0&quality=high&user_args=DEV-TENCENT",
+      "ipc.flv?action=live&channel=0&quality=standard&user_args=DEV-TENCENT",
+    ]);
+  });
+
+  it("rejects a grant id minted for another device", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const url = await unlockLive(h, cookie, "DEV-TENCENT", "high");
+    const grant = new URL(url, "http://gateway.local").searchParams.get("grant");
+    expect(grant).toBeTruthy();
+
+    const crossDevice = await h.app.inject({
+      method: "GET",
+      url: `/live/DEV-OFFLINE.flv?grant=${grant}`,
+      headers: { cookie },
+    });
+    expect(crossDevice.statusCode).toBe(403);
+    expect(crossDevice.json()).toMatchObject({ ok: false, reason: "grant_expired" });
+    expect(relayCalls(h.world, "/live")).toHaveLength(0);
   });
 
   it("returns protocol_unsupported for TUTK devices", async () => {
@@ -704,11 +960,11 @@ describe("GET /live/:deviceId.flv", () => {
     const h = await setup();
     const { cookie } = await login(h);
     await loadDevices(h, cookie);
-    await unlockLive(h, cookie, "DEV-TENCENT", "super2k");
+    const streamUrl = await unlockLive(h, cookie, "DEV-TENCENT", "super2k");
 
     const response = await h.app.inject({
       method: "GET",
-      url: "/live/DEV-TENCENT.flv?quality=super2k",
+      url: streamUrl,
       headers: { cookie },
     });
 
@@ -794,7 +1050,12 @@ describe("POST /api/devices/:id/command", () => {
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ ok: true, relayed: true });
+    expect(response.json()).toEqual({
+      ok: true,
+      relayed: true,
+      confirmed: false,
+      message: "指令已转发至本地中继（待设备确认）",
+    });
 
     const relayCall = relayCalls(h.world, "/command")[0];
     expect(relayCall.method).toBe("POST");
@@ -804,12 +1065,11 @@ describe("POST /api/devices/:id/command", () => {
       productId: "PROD-TENCENT",
       deviceName: "P2P-TENCENT",
       xp2pInfo: "XP2P-TICKET-abc123",
-      cmdPayload: buildXp2pCmdPayload(command, PHONE),
+      cmdPayload: buildXp2pCmdPayload(command, PHONE, "DEV-TENCENT"),
+      rawCommand: `UYTKZ,UP,${PHONE}`,
     });
-    expect(relayBody.cmdPayload).toBe(
-      `action=user_define&channel=0&cmd=UYTKZ,UP,${PHONE},${PHONE}`,
-    );
-    expect(relayBody.cmdPayload).toContain(`UYTKZ,UP,${PHONE}`);
+    expect(relayBody.cmdPayload).toContain("action=user_define&channel=0&cmd=");
+    expect(relayBody.cmdPayload).not.toContain("UYTKZ,UP");
   });
 
   it("forwards FORCE_RGB,1 for night vision", async () => {
@@ -827,8 +1087,60 @@ describe("POST /api/devices/:id/command", () => {
 
     expect(response.statusCode).toBe(200);
     const relayBody = JSON.parse(relayCalls(h.world, "/command")[0].body) as Record<string, string>;
-    expect(relayBody.cmdPayload).toBe(buildXp2pCmdPayload(command, PHONE));
-    expect(relayBody.cmdPayload).toContain("FORCE_RGB,1");
+    expect(relayBody.cmdPayload).toBe(buildXp2pCmdPayload(command, PHONE, "DEV-TENCENT"));
+    expect(relayBody.rawCommand).toBe("FORCE_RGB,1");
+    expect(relayBody.cmdPayload).not.toContain("FORCE_RGB,1");
+  });
+
+  it("forbids commands on a shared device with permissionControl=0", async () => {
+    const h = await setup();
+    h.world.devices.body = {
+      is_success: 1,
+      data: [
+        {
+          deviceId: "DEV-SHARED-DENIED",
+          deviceName: "共享受限",
+          p2pDeviceName: "P2P-SHARED-DENIED",
+          online: 1,
+          deviceType: "30",
+          productId: "PROD-SHARED-DENIED",
+          shareStatus: 1,
+          permissionControl: "0",
+        },
+      ],
+    };
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-SHARED-DENIED/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      ok: false,
+      reason: "control_forbidden",
+      message: "当前共享权限不支持控制该设备",
+    });
+    expect(relayCalls(h.world, "/command")).toHaveLength(0);
+  });
+
+  it("lazily loads devices on a cold session before sending a command", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    expect(upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")).toHaveLength(0);
+
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "led", enabled: true },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(upstreamCalls(h.world, "/bind/bind/getDeviceByUserId")).toHaveLength(1);
+    expect(relayCalls(h.world, "/command")).toHaveLength(1);
   });
 
   it("returns 503 relay_unavailable when the relay answers with an error", async () => {

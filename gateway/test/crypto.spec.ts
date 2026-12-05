@@ -13,7 +13,15 @@
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
-import { AES_IV, AES_KEY, SALT, decryptPostBodyForTest, postBody, serializeParams } from "../src/crypto.js";
+import {
+  AES_IV,
+  AES_KEY,
+  SALT,
+  decryptPostBodyForTest,
+  encryptDeviceCommand,
+  postBody,
+  serializeParams,
+} from "../src/crypto.js";
 import {
   DEFAULT_CHANNEL,
   DEFAULT_QUALITY,
@@ -254,6 +262,108 @@ describe("decryptPostBodyForTest", () => {
 });
 
 // =======================================================================================
+// EncryptUtils.encrypt (device-keyed command encryption)
+// =======================================================================================
+
+/**
+ * Independent re-derivation from the native disassembly (`0x6e714`), written separately from the
+ * module: Base64 the message, prefix `deviceId[2]`, then compose `OP[idx2](OP[idx1](block))` for
+ * every 4-byte block using the six `op_a`..`op_f` permutations from `.rodata`/relocations.
+ */
+const OP_PERMUTATIONS: ReadonlyArray<readonly number[]> = [
+  [1, 0, 2, 3],
+  [2, 1, 0, 3],
+  [3, 1, 2, 0],
+  [0, 2, 1, 3],
+  [0, 3, 2, 1],
+  [0, 1, 3, 2],
+];
+
+function referenceEncryptDeviceCommand(message: string, deviceId: string): string {
+  const encoded = Buffer.from(Buffer.from(message, "utf8").toString("base64"), "latin1");
+  const device = Buffer.from(deviceId, "utf8");
+  const out: number[] = [device[2] ?? 0];
+
+  for (let group = 0; group < encoded.length / 4; group += 1) {
+    const keyByte = device[group % device.length] as number;
+    let firstIndex = keyByte % 6;
+    const secondIndex = Math.floor((keyByte * 0xcd) / 0x800) % 6;
+    if (firstIndex === secondIndex) firstIndex = (firstIndex + 1) % 6;
+
+    const block = [...encoded.subarray(group * 4, group * 4 + 4)];
+    const first = (OP_PERMUTATIONS[firstIndex] as readonly number[]).map(index => block[index]);
+    const second = (OP_PERMUTATIONS[secondIndex] as readonly number[]).map(index => first[index]);
+    out.push(...(second as number[]));
+  }
+
+  return Buffer.from(out).toString("latin1");
+}
+
+function outputHex(text: string): string {
+  return Buffer.from(text, "latin1").toString("hex");
+}
+
+describe("encryptDeviceCommand (EncryptUtils.encrypt @ 0x6e714)", () => {
+  // Hex (not raw text) keeps these vectors readable in source without terminal redaction.
+  it.each([
+    ["FORCE_RGB,1", "DEV-TENCENT", "566b5339525651306643646b554c3d4445"],
+    ["SET_LED,1", "abc", "63565530554678305852777843"],
+    ["UYTKZ,UP,12345678901", "DEV-TENCENT", "5656556c566f533173734156564d7a5449324e5544674e7a35454d443d"],
+    ["", "DEVICE-0", "56"],
+  ])("matches the native byte layout for %j / %j", (message, deviceId, expectedHex) => {
+    expect(outputHex(encryptDeviceCommand(message, deviceId))).toBe(expectedHex);
+  });
+
+  it("matches the independent disassembly re-derivation for many messages/device ids", () => {
+    const messages = [
+      "",
+      "1",
+      "FORCE_RGB,0",
+      "FORCE_RGB,1",
+      "SET_LED,0",
+      "PTZ_TRACK,2",
+      "CRY_DETECT_SENSE,1",
+      "SLEEP_TRACKING,1",
+      "DISABLE_LOGO_DISP,1",
+      "UISPC,3,1",
+      "UYTKZ,UP,13800000000",
+      "UYTKZ,DOWN,13800138000",
+      "a".repeat(129),
+    ];
+    const deviceIds = ["abc", "DEV-TENCENT", "DEVICE-0", "P2P_DEVICE_1234567890", "设备-1"];
+    for (const message of messages) {
+      for (const deviceId of deviceIds) {
+        expect(encryptDeviceCommand(message, deviceId)).toBe(
+          referenceEncryptDeviceCommand(message, deviceId),
+        );
+      }
+    }
+  });
+
+  it("uses deviceId[2] as the first byte and emits exactly one byte per Base64 char", () => {
+    for (const message of ["SET_LED,1", "FORCE_RGB,1", "UYTKZ,LEFT,13800138000"]) {
+      const encrypted = encryptDeviceCommand(message, "DEV-TENCENT");
+      expect(encrypted[0]).toBe("V"); // "DEV..." -> index 2
+      expect(encrypted).toHaveLength(1 + Buffer.from(message).toString("base64").length);
+    }
+    expect(encryptDeviceCommand("SET_LED,1", "ABC")).toHaveLength(1 + Buffer.from("SET_LED,1").toString("base64").length);
+  });
+
+  it("is deterministic but changes with the device id and never contains the plaintext", () => {
+    const first = encryptDeviceCommand("FORCE_RGB,1", "DEVICE-A");
+    expect(encryptDeviceCommand("FORCE_RGB,1", "DEVICE-A")).toBe(first);
+    expect(encryptDeviceCommand("FORCE_RGB,1", "AAAAAA-A")).not.toBe(first);
+    expect(first).not.toContain("FORCE_RGB,1");
+  });
+
+  it("never emits a NUL terminator as part of the returned string", () => {
+    const encrypted = encryptDeviceCommand("FORCE_RGB,1", "DEV-TENCENT");
+    expect(encrypted.includes("\0")).toBe(false);
+    expect(encrypted).toHaveLength(1 + Buffer.from("FORCE_RGB,1").toString("base64").length);
+  });
+});
+
+// =======================================================================================
 // commands.ts
 // =======================================================================================
 
@@ -302,38 +412,51 @@ describe("buildCommandMessage", () => {
 });
 
 describe("buildXp2pCmdPayload", () => {
+  const DEVICE = "DEV-TENCENT";
+
   it("defaults to channel 0 and always appends ,phone (StreamUtils.getCmd)", () => {
-    expect(buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE)).toBe(
-      `action=user_define&channel=0&cmd=FORCE_RGB,1,${PHONE}`,
+    expect(buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE, DEVICE)).toBe(
+      `action=user_define&channel=0&cmd=${encryptDeviceCommand("FORCE_RGB,1", DEVICE)},${PHONE}`,
     );
     expect(DEFAULT_CHANNEL).toBe(0);
   });
 
+  it("encrypts the sendMsg with the device id, never forwarding it in plaintext", () => {
+    const payload = buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE, DEVICE);
+    expect(payload).not.toContain("FORCE_RGB,1");
+    expect(payload.startsWith(`action=user_define&channel=0&cmd=`)).toBe(true);
+    expect(payload.endsWith(`,${PHONE}`)).toBe(true);
+    expect(payload).toContain(encryptDeviceCommand("FORCE_RGB,1", DEVICE));
+  });
+
   it("uses the given channel", () => {
-    expect(buildXp2pCmdPayload({ type: "cry_sensitivity", level: 2 }, PHONE, 2)).toBe(
-      `action=user_define&channel=2&cmd=CRY_DETECT_SENSE,2,${PHONE}`,
+    expect(buildXp2pCmdPayload({ type: "cry_sensitivity", level: 2 }, PHONE, DEVICE, 2)).toBe(
+      `action=user_define&channel=2&cmd=${encryptDeviceCommand("CRY_DETECT_SENSE,2", DEVICE)},${PHONE}`,
     );
   });
 
-  it("matches StreamUtils.getCmd literally, so ptz carries the phone twice (pinned behaviour)", () => {
-    expect(buildXp2pCmdPayload({ type: "ptz", direction: "LEFT" }, PHONE)).toBe(
-      `action=user_define&channel=0&cmd=UYTKZ,LEFT,${PHONE},${PHONE}`,
+  it("matches Cmd.java:240 literally, so ptz carries the phone inside and after the ciphertext", () => {
+    const raw = `UYTKZ,LEFT,${PHONE}`;
+    expect(buildXp2pCmdPayload({ type: "ptz", direction: "LEFT" }, PHONE, DEVICE)).toBe(
+      `action=user_define&channel=0&cmd=${encryptDeviceCommand(raw, DEVICE)},${PHONE}`,
     );
   });
 
-  it.each(ALL_COMMANDS)("wraps %j exactly like getCmd(channel, buildCommandMessage(cmd, phone), phone)", (cmd) => {
+  it.each(ALL_COMMANDS)("wraps %j exactly like getCmd(channel, encrypt(sendMsg, deviceId), phone)", (cmd) => {
     for (const channel of [undefined, 0, 1, 2]) {
-      const payload = buildXp2pCmdPayload(cmd, PHONE, channel);
+      const payload = buildXp2pCmdPayload(cmd, PHONE, DEVICE, channel);
       const ch = channel ?? 0;
-      expect(payload).toBe(`action=user_define&channel=${ch}&cmd=${buildCommandMessage(cmd, PHONE)},${PHONE}`);
+      const raw = buildCommandMessage(cmd, PHONE);
+      expect(payload).toBe(
+        `action=user_define&channel=${ch}&cmd=${encryptDeviceCommand(raw, DEVICE)},${PHONE}`,
+      );
       expect(payload.endsWith(`,${PHONE}`)).toBe(true);
       expect(payload.split("cmd=")).toHaveLength(2);
     }
   });
 
-  it("is pure ASCII / URL-safe enough to be used verbatim after the URL prefix", () => {
-    const payload = buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, "13800000000", 0);
-    expect(payload).toBe("action=user_define&channel=0&cmd=UYTKZ,UP,13800000000,13800000000");
+  it("is pure printable ASCII / URL-safe enough to be used verbatim after the URL prefix", () => {
+    const payload = buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, "13800000000", DEVICE, 0);
     expect(/^[\x21-\x7e]+$/.test(payload)).toBe(true);
   });
 });
@@ -344,7 +467,7 @@ describe("buildXp2pLiveUrl", () => {
     expect(DEFAULT_QUALITY).toBe("super2k");
   });
 
-  it.each(["super2k", "super4k", "high", "standard"] as const)("supports quality %s", (quality) => {
+  it.each(["super2k", "super3k", "super4k", "high", "standard"] as const)("supports quality %s", (quality) => {
     expect(buildXp2pLiveUrl("DEV", quality, 1)).toBe(`ipc.flv?action=live&channel=1&quality=${quality}&user_args=DEV`);
   });
 
