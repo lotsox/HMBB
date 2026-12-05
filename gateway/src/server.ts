@@ -1,0 +1,99 @@
+/**
+ * Gateway entry point.
+ *
+ * `buildApp()` is dependency-injectable so the whole HTTP surface can be unit-tested with a fake
+ * upstream/relay `fetch`, a fake clock and a loopback relay origin. Running this file directly
+ * listens on `127.0.0.1:8787` and, when a built web client exists, serves it from the same
+ * origin so the browser's HttpOnly `sid` cookie just works.
+ */
+import { existsSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import cookie from "@fastify/cookie";
+import fastifyStatic from "@fastify/static";
+import Fastify, { type FastifyInstance } from "fastify";
+
+import {
+  DEFAULT_RELAY_ORIGIN,
+} from "./media.js";
+import { registerRoutes } from "./routes.js";
+import { SessionStore } from "./session.js";
+import { UpstreamClient } from "./upstream.js";
+
+export const DEFAULT_PORT = 8787;
+export const DEFAULT_HOST = "127.0.0.1";
+
+export interface BuildAppDeps {
+  /** Injected for tests; defaults to the global `fetch`. */
+  fetchFn?: typeof fetch;
+  /** Loopback XP2P relay origin, default `http://127.0.0.1:8788`. */
+  relayOrigin?: string;
+  /** Injected clock for playback-grant/session-expiry tests. */
+  nowFn?: () => number;
+  /** Optional Fastify logger (off by default so tests stay quiet). */
+  logger?: boolean;
+}
+
+function webDistDirectory(): string {
+  return fileURLToPath(new URL("../../web/dist/", import.meta.url));
+}
+
+/**
+ * Builds the fully wired Fastify application. The caller owns `app.close()`.
+ */
+export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance> {
+  const nowFn = deps.nowFn ?? Date.now;
+  const fetchFn = deps.fetchFn ?? fetch;
+  const relayOrigin = deps.relayOrigin ?? DEFAULT_RELAY_ORIGIN;
+
+  const app = Fastify({ logger: deps.logger ?? false });
+
+  await app.register(cookie);
+
+  const sessions = new SessionStore({ nowFn });
+  const upstream = new UpstreamClient({ fetchFn, nowFn });
+
+  registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn });
+
+  app.setErrorHandler((error, request, reply) => {
+    request.log.error(error);
+    if (reply.sent) return;
+    void reply.code(500).send({ ok: false, reason: "internal_error", message: "网关内部错误" });
+  });
+
+  const distDir = webDistDirectory();
+  if (existsSync(`${distDir}index.html`)) {
+    await app.register(fastifyStatic, {
+      root: distDir,
+      prefix: "/",
+      index: ["index.html"],
+    });
+  }
+
+  return app;
+}
+
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(entry).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+async function main(): Promise<void> {
+  const port = Number.parseInt(process.env.PORT ?? String(DEFAULT_PORT), 10);
+  const host = process.env.HOST ?? DEFAULT_HOST;
+  const relayOrigin = process.env.RELAY_ORIGIN?.trim() || DEFAULT_RELAY_ORIGIN;
+  const app = await buildApp({ relayOrigin });
+  await app.listen({ port: Number.isFinite(port) ? port : DEFAULT_PORT, host });
+}
+
+if (isDirectExecution()) {
+  main().catch(error => {
+    console.error("[gateway] failed to start:", error);
+    process.exitCode = 1;
+  });
+}

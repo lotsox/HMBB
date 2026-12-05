@@ -1,0 +1,383 @@
+/**
+ * Browser-facing HTTP API.
+ *
+ * Contract: every response matches `web/src/types.ts`; credentials stay in {@link Session}.
+ * The only browser state is the opaque HttpOnly `sid` cookie.
+ */
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+
+import { buildXp2pCmdPayload, type CameraCommand, type PtzDirection, type QualityLevel } from "./commands.js";
+import {
+  RelayError,
+  fetchRelayLive,
+  sendRelayCommand,
+  toNodeReadable,
+} from "./media.js";
+import type { Session, SessionStore } from "./session.js";
+import type { UpstreamClient } from "./upstream.js";
+import {
+  QUALITY_LEVELS,
+  SID_COOKIE,
+  type DeviceItem,
+  type PlaybackGrant,
+} from "./types.js";
+
+/** Playback grants are valid for one minute; the client re-requests before expiry. */
+export const PLAYBACK_GRANT_TTL_MS = 60_000;
+export const DEFAULT_LIVE_QUALITY: QualityLevel = "high";
+
+export interface RouteDependencies {
+  sessions: SessionStore;
+  upstream: UpstreamClient;
+  relayOrigin: string;
+  fetchFn: typeof fetch;
+  nowFn: () => number;
+}
+
+const UNAUTHORIZED = { ok: false as const, reason: "unauthorized" };
+
+function cookieSession(request: FastifyRequest, sessions: SessionStore): Session | null {
+  return sessions.get(request.cookies?.[SID_COOKIE]);
+}
+
+function requireSession(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  sessions: SessionStore,
+): Session | null {
+  const session = cookieSession(request, sessions);
+  if (!session) {
+    void reply.code(401).send(UNAUTHORIZED);
+    return null;
+  }
+  return session;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const PTZ_DIRECTIONS: ReadonlySet<string> = new Set<PtzDirection>(["UP", "DOWN", "LEFT", "RIGHT"]);
+
+/** Runtime validation for the tagged union shared with the browser. */
+export function isCameraCommand(value: unknown): value is CameraCommand {
+  if (!isRecord(value) || typeof value.type !== "string") return false;
+  switch (value.type) {
+    case "ptz":
+      return typeof value.direction === "string" && PTZ_DIRECTIONS.has(value.direction);
+    case "ptz_track":
+      return value.mode === 0 || value.mode === 1 || value.mode === 2;
+    case "night_vision":
+      return typeof value.forceIr === "boolean";
+    case "cry_sensitivity":
+      return value.level === 0 || value.level === 1 || value.level === 2;
+    case "sleep_tracking":
+      return typeof value.enabled === "boolean";
+    case "flip":
+      return (
+        (value.axis === "horizontal" || value.axis === "vertical") &&
+        typeof value.enabled === "boolean"
+      );
+    case "watermark":
+      return typeof value.disabled === "boolean";
+    case "led":
+      return typeof value.enabled === "boolean";
+    default:
+      return false;
+  }
+}
+
+function parseQuality(value: unknown): QualityLevel | "invalid" {
+  if (value === undefined) return DEFAULT_LIVE_QUALITY;
+  if (typeof value !== "string" || !QUALITY_LEVELS.includes(value as QualityLevel)) return "invalid";
+  return value as QualityLevel;
+}
+
+function deviceOrForbidden(
+  session: Session,
+  deviceId: string,
+  reply: FastifyReply,
+): DeviceItem | null {
+  const device = session.getDevice(deviceId);
+  if (!device) {
+    void reply.code(403).send({ ok: false, reason: "forbidden", message: "无权访问该设备" });
+    return null;
+  }
+  return device;
+}
+
+export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): void {
+  const { sessions, upstream, relayOrigin, fetchFn, nowFn } = deps;
+
+  /* ------------------------------------------------------------------ auth */
+
+  app.post("/api/auth/login", async (request, reply) => {
+    const body = request.body;
+    const phone = isRecord(body) && typeof body.phone === "string" ? body.phone.trim() : "";
+    const pwd = isRecord(body) && typeof body.pwd === "string" ? body.pwd : "";
+
+    if (phone.length === 0 || pwd.trim().length === 0) {
+      return reply.code(400).send({
+        ok: false,
+        reason: "invalid_request",
+        message: "手机号和密码不能为空",
+      });
+    }
+
+    const result = await upstream.login(phone, pwd);
+    if (!result.ok) {
+      if (result.reason === "sms_verification_required") {
+        return reply.code(403).send({
+          ok: false,
+          reason: "sms_verification_required",
+          message: result.message,
+        });
+      }
+      return reply.code(401).send({
+        ok: false,
+        reason: "invalid_credentials",
+        message: result.message,
+      });
+    }
+
+    // A fresh login supersedes any previous browser session (and kills its streams).
+    sessions.destroy(request.cookies?.[SID_COOKIE]);
+    const session = sessions.create(result.credentials);
+    reply.setCookie(SID_COOKIE, session.sid, {
+      httpOnly: true,
+      sameSite: "strict",
+      path: "/",
+    });
+
+    return reply.code(200).send({ ok: true, displayName: session.displayName });
+  });
+
+  app.post("/api/auth/logout", async (request, reply) => {
+    sessions.destroy(request.cookies?.[SID_COOKIE]);
+    reply.clearCookie(SID_COOKIE, { path: "/" });
+    return reply.code(204).send();
+  });
+
+  app.get("/api/auth/me", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+    return reply.code(200).send({ ok: true, displayName: session.displayName });
+  });
+
+  /* --------------------------------------------------------------- devices */
+
+  app.get("/api/devices", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    try {
+      const devices = await upstream.getDevices(session);
+      session.cacheDevices(devices);
+      return reply.code(200).send({ ok: true, devices });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "获取设备列表失败";
+      return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+    }
+  });
+
+  /* ------------------------------------------------------------------ live */
+
+  app.get<{ Params: { id: string }; Querystring: { quality?: unknown } }>(
+    "/api/devices/:id/live",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
+
+      const device = deviceOrForbidden(session, request.params.id, reply);
+      if (!device) return reply;
+
+      if (device.protocol === "tutk") {
+        return reply.code(200).send({ ok: true, mode: "tutk", reason: "protocol_unsupported" });
+      }
+      if (!device.online) {
+        return reply.code(409).send({ ok: false, reason: "offline", message: "设备当前离线" });
+      }
+      if (device.p2pDeviceName.length === 0 || device.productId.length === 0) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "设备缺少 P2P 参数",
+        });
+      }
+      if (device.protocol !== "tencent") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "暂不支持该设备的直播协议",
+        });
+      }
+
+      const quality = parseQuality(request.query?.quality);
+      if (quality === "invalid") {
+        return reply.code(400).send({
+          ok: false,
+          reason: "invalid_quality",
+          message: "不支持的清晰度",
+        });
+      }
+
+      let xp2pInfo: string | undefined;
+      try {
+        xp2pInfo = await upstream.getP2pInfo(session, device);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+        return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+      }
+      if (!xp2pInfo) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "未获取到 XP2P 票据",
+        });
+      }
+
+      const grant: PlaybackGrant = {
+        deviceId: device.deviceId,
+        xp2pInfo,
+        productId: device.productId,
+        p2pDeviceName: device.p2pDeviceName,
+        quality,
+        expiresAt: nowFn() + PLAYBACK_GRANT_TTL_MS,
+      };
+      session.setGrant(grant);
+
+      const streamUrl = `/live/${encodeURIComponent(device.deviceId)}.flv?quality=${encodeURIComponent(grant.quality)}`;
+      return reply.code(200).send({
+        ok: true,
+        mode: "tencent",
+        streamUrl,
+        expiresIn: PLAYBACK_GRANT_TTL_MS / 1_000,
+      });
+    },
+  );
+
+  app.get<{ Params: { deviceId: string } }>("/live/:deviceId.flv", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const deviceId = request.params.deviceId;
+    const device = session.getDevice(deviceId);
+    if (!device) {
+      return reply.code(403).send({ ok: false, reason: "forbidden", message: "无权访问该设备" });
+    }
+
+    const grant = session.getValidGrant(deviceId);
+    if (!grant) {
+      return reply.code(403).send({
+        ok: false,
+        reason: "grant_expired",
+        message: "播放授权已过期，请重新获取直播地址",
+      });
+    }
+
+    const controller = new AbortController();
+    session.registerStream(controller);
+
+    let cleaned = false;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      session.unregisterStream(controller);
+    };
+    // Client disconnect must abort the relay fetch even while it is still connecting.
+    reply.raw.once("close", () => {
+      controller.abort();
+      cleanup();
+    });
+
+    try {
+      const upstreamResponse = await fetchRelayLive(fetchFn, relayOrigin, grant, controller.signal);
+      const stream = toNodeReadable(upstreamResponse);
+
+      const contentType = upstreamResponse.headers.get("content-type") ?? "video/x-flv";
+      reply.header("Content-Type", contentType);
+      reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
+      reply.header("Pragma", "no-cache");
+
+      stream.once("close", cleanup);
+      stream.once("error", cleanup);
+
+      return reply.send(stream);
+    } catch (error) {
+      cleanup();
+      if (controller.signal.aborted) {
+        return reply.code(499).send({ ok: false, reason: "client_closed" });
+      }
+      const message = error instanceof RelayError ? error.message : "本地视频中继不可用";
+      return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
+    }
+  });
+
+  /* --------------------------------------------------------------- command */
+
+  app.post<{ Params: { id: string } }>("/api/devices/:id/command", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const device = deviceOrForbidden(session, request.params.id, reply);
+    if (!device) return reply;
+
+    if (device.protocol !== "tencent") {
+      return reply.code(422).send({
+        ok: false,
+        reason: "protocol_unsupported",
+        message: "该设备不支持网页控制指令",
+      });
+    }
+    if (!isCameraCommand(request.body)) {
+      return reply.code(400).send({
+        ok: false,
+        reason: "invalid_command",
+        message: "无效的控制指令",
+      });
+    }
+
+    // Reuse the ticket from a live grant when one is still valid; otherwise fetch a fresh one.
+    let xp2pInfo = session.getValidGrant(device.deviceId)?.xp2pInfo;
+    if (!xp2pInfo) {
+      try {
+        xp2pInfo = await upstream.getP2pInfo(session, device);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+        return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+      }
+    }
+    if (!xp2pInfo) {
+      return reply.code(422).send({
+        ok: false,
+        reason: "missing_fields",
+        message: "未获取到 XP2P 票据",
+      });
+    }
+
+    const cmdPayload = buildXp2pCmdPayload(request.body, session.phone);
+    try {
+      const relayed = await sendRelayCommand(fetchFn, relayOrigin, {
+        productId: device.productId,
+        p2pDeviceName: device.p2pDeviceName,
+        xp2pInfo,
+        cmdPayload,
+      });
+      if (!relayed) {
+        return reply.code(503).send({
+          ok: false,
+          reason: "relay_unavailable",
+          message: "本地中继未就绪，指令未送达",
+        });
+      }
+      return reply.code(200).send({ ok: true, relayed: true });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return reply.code(503).send({
+        ok: false,
+        reason: "relay_unavailable",
+        message: `本地中继不可用：${detail}`,
+      });
+    }
+  });
+}
