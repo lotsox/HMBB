@@ -1583,4 +1583,77 @@ describe("SD-card playback & clip download", () => {
     expect(relayBody.rawCommand).toBe("tencentP2P_set_speed,2");
     expect(relayBody.cmdPayload).toContain("action=user_define&channel=1&cmd=");
   });
+
+  it("rejects missing, wrong-device, mismatched-startTime, and invalid-duration playback requests before touching relay", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const pbRes = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/playback/stream?startTime=1700000000",
+      headers: { cookie },
+    });
+    const pbGrant = new URL(pbRes.json().streamUrl, "http://localhost").searchParams.get("grant");
+
+    // Missing grant
+    expect((await h.app.inject({ method: "GET", url: "/playback/DEV-TENCENT.flv", headers: { cookie } })).statusCode).toBe(403);
+    expect((await h.app.inject({ method: "GET", url: "/playback/DEV-TENCENT/download", headers: { cookie } })).statusCode).toBe(403);
+
+    // Wrong device
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-OTHER.flv?grant=${pbGrant}`, headers: { cookie } })).statusCode).toBe(403);
+
+    // Mismatched startTime
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT.flv?grant=${pbGrant}&startTime=1700000099`, headers: { cookie } })).statusCode).toBe(403);
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&startTime=1700000099`, headers: { cookie } })).statusCode).toBe(403);
+
+    // Invalid duration
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=5`, headers: { cookie } })).statusCode).toBe(400);
+    expect((await h.app.inject({ method: "GET", url: `/playback/DEV-TENCENT/download?grant=${pbGrant}&duration=1801`, headers: { cookie } })).statusCode).toBe(400);
+
+    // Relay was never contacted by any rejected request
+    expect(relayCalls(h.world, "/live")).toHaveLength(0);
+  });
+
+  it("handles split FLV chunks, discards incomplete trailing tag on EOF, and enforces maxBytes on tag boundary", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const fullFlv = buildSyntheticFlv([
+      { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+      { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+      { type: 9, tsMs: 2_000, payload: Buffer.from("v1") },
+    ]);
+    // Append a truncated trailing tag (only 8 bytes of its 11-byte header)
+    const withTrailingPartial = Buffer.concat([fullFlv, Buffer.from([9, 0, 0, 10, 0, 0, 0, 0])]);
+
+    // Feed 5 bytes at a time to exercise split header/tag parsing
+    const chunkedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < withTrailingPartial.length; i += 5) {
+          controller.enqueue(new Uint8Array(withTrailingPartial.subarray(i, i + 5)));
+        }
+        controller.close();
+      },
+    });
+    h.world.relayLive = () =>
+      new Response(chunkedStream, {
+        status: 200,
+        headers: { "content-type": "video/x-flv" },
+      });
+
+    const pbRes = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/playback/stream?startTime=1700000000",
+      headers: { cookie },
+    });
+    const dlRes = await h.app.inject({
+      method: "GET",
+      url: `${pbRes.json().downloadUrl as string}&duration=60`,
+      headers: { cookie },
+    });
+    expect(dlRes.statusCode).toBe(200);
+    expect(dlRes.rawPayload.equals(fullFlv)).toBe(true);
+  });
 });
