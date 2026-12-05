@@ -41,6 +41,24 @@ export class UpstreamError extends Error {
   override readonly name = "UpstreamError";
 }
 
+/**
+ * Upstream answered `500713`: the official session is gone and the browser must log in again.
+ *
+ * Carries the token version the request was sent with so routes can tell a genuinely-expired
+ * session apart from a stale response that lost a concurrent token-rotation race.
+ */
+export class SessionExpiredError extends Error {
+  override readonly name = "SessionExpiredError";
+  readonly sessionSid: string;
+  readonly sentTokenVersion: number;
+
+  constructor(sessionSid: string, sentTokenVersion: number) {
+    super("官方登录凭证已过期（500713）");
+    this.sessionSid = sessionSid;
+    this.sentTokenVersion = sentTokenVersion;
+  }
+}
+
 export interface UpstreamClientOptions {
   fetchFn?: FetchFn;
   nowFn?: () => number;
@@ -96,6 +114,18 @@ function isSmsVerificationRequired(body: JsonObject): boolean {
     String(body.is_success ?? "") === "500616" ||
     String(body.code ?? "") === "500616" ||
     String(asObject(body.data)?.code ?? "") === "500616"
+  );
+}
+
+/**
+ * True when either success/code field carries `500713` (session expired). Handles numeric and
+ * string codes, including a parseable JSON body returned with a non-2xx HTTP status.
+ */
+function isSessionExpired(body: JsonObject): boolean {
+  return (
+    String(body.is_success ?? "") === "500713" ||
+    String(body.code ?? "") === "500713" ||
+    String(asObject(body.data)?.code ?? "") === "500713"
   );
 }
 
@@ -208,6 +238,9 @@ export class UpstreamClient {
 
     const data = postBody(serializeParams(params), mode, Math.floor(this.nowFn() / 1_000));
     const body = new URLSearchParams({ data }).toString();
+    // Capture the version BEFORE the request goes out: a response may only rotate the token if
+    // no newer response already did so while this one was in flight.
+    const sentTokenVersion = session ? session.tokenVersion : 0;
 
     let response: Response;
     try {
@@ -221,9 +254,6 @@ export class UpstreamClient {
       throw new UpstreamError(`官方服务不可达：${detail}`);
     }
 
-    // Every authenticated response may rotate the token; keep it only in this process.
-    session?.updateToken(response.headers.get("token"));
-
     const text = await response.text();
     let parsed: unknown = null;
     if (text.length > 0) {
@@ -233,7 +263,19 @@ export class UpstreamClient {
         parsed = null;
       }
     }
-    return { response, body: asObject(parsed) ?? {} };
+    const parsedBody = asObject(parsed) ?? {};
+
+    // Expiry takes precedence over rotation: a `500713` response must never refresh the token.
+    if (session && isSessionExpired(parsedBody)) {
+      throw new SessionExpiredError(session.sid, sentTokenVersion);
+    }
+
+    // Every authenticated response may rotate the token; keep it only in this process. The
+    // version guard makes late, earlier-started responses lose the race instead of clobbering
+    // a newer token.
+    session?.updateToken(response.headers.get("token"), sentTokenVersion);
+
+    return { response, body: parsedBody };
   }
 
   /** `user/api/auth/v1/v2/login` (mode 1). Optional `code` supplies the 6-digit SMS code. */
@@ -365,7 +407,10 @@ export class UpstreamClient {
         if (device.protocol !== "tencent" || hasOnlineValue(raw)) return;
         try {
           device.online = await this.getTencentDeviceStatus(session, device);
-        } catch {
+        } catch (error) {
+          // A 500713 during the status fan-out invalidates the whole session; never downgrade
+          // it to `online = false` (which would silently hide the expiry).
+          if (error instanceof SessionExpiredError) throw error;
           device.online = false;
         }
       }),

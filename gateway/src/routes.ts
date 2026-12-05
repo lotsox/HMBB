@@ -14,6 +14,7 @@ import {
   toNodeReadable,
 } from "./media.js";
 import type { Session, SessionStore } from "./session.js";
+import { SessionExpiredError } from "./upstream.js";
 import type { UpstreamClient } from "./upstream.js";
 import {
   QUALITY_LEVELS,
@@ -55,6 +56,40 @@ function requireSession(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Translates an upstream `500713` into the browser contract.
+ *
+ * If the failing request was sent with a token version older than the session's current one, a
+ * concurrent response already rotated the token: the session is still valid, so keep it and ask
+ * the browser to retry. Otherwise the official session is genuinely gone: destroy it server-side
+ * (so replaying the old `sid` can never work) and clear the cookie only when it is the same one.
+ */
+export function handleSessionExpired(
+  error: SessionExpiredError,
+  session: Session,
+  request: FastifyRequest,
+  reply: FastifyReply,
+  sessions: SessionStore,
+): FastifyReply {
+  if (error.sentTokenVersion < session.tokenVersion) {
+    return reply.code(401).send({
+      ok: false,
+      reason: "session_expired",
+      message: "登录凭证已更新，请重试",
+    });
+  }
+
+  sessions.destroy(session.sid);
+  if (request.cookies?.[SID_COOKIE] === session.sid) {
+    reply.clearCookie(SID_COOKIE, { path: "/" });
+  }
+  return reply.code(401).send({
+    ok: false,
+    reason: "session_expired",
+    message: "登录已过期，请重新登录",
+  });
 }
 
 const PTZ_DIRECTIONS: ReadonlySet<string> = new Set<PtzDirection>(["UP", "DOWN", "LEFT", "RIGHT"]);
@@ -247,6 +282,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       session.cacheDevices(devices);
       return reply.code(200).send({ ok: true, devices });
     } catch (error) {
+      if (error instanceof SessionExpiredError) {
+        return handleSessionExpired(error, session, request, reply, sessions);
+      }
       const message = error instanceof Error ? error.message : "获取设备列表失败";
       return reply.code(502).send({ ok: false, reason: "upstream_error", message });
     }
@@ -297,6 +335,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       try {
         xp2pInfo = await upstream.getP2pInfo(session, device);
       } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          return handleSessionExpired(error, session, request, reply, sessions);
+        }
         const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
         return reply.code(502).send({ ok: false, reason: "upstream_error", message });
       }
@@ -348,13 +389,39 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     }
 
     const controller = new AbortController();
-    session.registerStream(controller);
+    // `requireSession` looked the session up, but another request may have destroyed it
+    // concurrently (logout / 500713) before this handler registers its stream. Never register an
+    // orphaned stream on a dead session.
+    if (session.isDestroyed) {
+      controller.abort();
+      if (request.cookies?.[SID_COOKIE] === session.sid) {
+        reply.clearCookie(SID_COOKIE, { path: "/" });
+      }
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
+
+    const unregister = session.registerStream(controller);
+    if (controller.signal.aborted) {
+      unregister();
+      if (request.cookies?.[SID_COOKIE] === session.sid) {
+        reply.clearCookie(SID_COOKIE, { path: "/" });
+      }
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
 
     let cleaned = false;
     const cleanup = (): void => {
       if (cleaned) return;
       cleaned = true;
-      session.unregisterStream(controller);
+      unregister();
     };
     // Client disconnect must abort the relay fetch even while it is still connecting.
     reply.raw.once("close", () => {
@@ -415,6 +482,9 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       try {
         xp2pInfo = await upstream.getP2pInfo(session, device);
       } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          return handleSessionExpired(error, session, request, reply, sessions);
+        }
         const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
         return reply.code(502).send({ ok: false, reason: "upstream_error", message });
       }
