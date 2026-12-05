@@ -28,6 +28,8 @@ export interface BuildAppDeps {
   fetchFn?: typeof fetch;
   /** Loopback XP2P relay origin, default `http://127.0.0.1:8788`. */
   relayOrigin?: string;
+  /** Official Simshine API origin, default {@link UPSTREAM_ORIGIN}. */
+  upstreamOrigin?: string;
   /** Injected clock for playback-grant/session-expiry tests. */
   nowFn?: () => number;
   /** Optional Fastify logger (off by default so tests stay quiet). */
@@ -51,7 +53,7 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
   await app.register(cookie);
 
   const sessions = new SessionStore({ nowFn });
-  const upstream = new UpstreamClient({ fetchFn, nowFn });
+  const upstream = new UpstreamClient({ fetchFn, nowFn, baseUrl: deps.upstreamOrigin });
 
   registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn });
 

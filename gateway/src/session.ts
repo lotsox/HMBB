@@ -28,6 +28,8 @@ export function createSessionId(): string {
 export class Session {
   /** Official API token; rotates whenever an upstream response carries a new `token` header. */
   token: string;
+  private _tokenVersion = 0;
+  private _destroyed = false;
   readonly userId: string;
   readonly phone: string;
   readonly displayName: string;
@@ -64,15 +66,42 @@ export class Session {
     return this.id;
   }
 
-  /** Refreshes the token only when the upstream actually rotated it. */
-  updateToken(token: string | null | undefined): void {
-    if (typeof token === "string" && token.length > 0) this.token = token;
+  /** True once the session was logged out or invalidated by an upstream `500713`. */
+  get isDestroyed(): boolean {
+    return this._destroyed;
   }
 
-  /** Replaces the cached device whitelist. */
+  /** Monotonic counter incremented on every accepted token rotation. */
+  get tokenVersion(): number {
+    return this._tokenVersion;
+  }
+
+  /**
+   * Refreshes the token only when the upstream actually rotated it.
+   *
+   * `expectedVersion` is the {@link tokenVersion} observed *before* the request was sent. A
+   * response that started against an older version is stale and must never overwrite a token
+   * rotated by a newer in-flight response. Returns whether the token was applied.
+   */
+  updateToken(nextToken: string | null | undefined, expectedVersion?: number): boolean {
+    if (this._destroyed) return false;
+    if (typeof nextToken !== "string" || nextToken.trim().length === 0) return false;
+    if (expectedVersion !== undefined && expectedVersion < this._tokenVersion) return false;
+    this.token = nextToken;
+    this._tokenVersion += 1;
+    return true;
+  }
+
+  /** Replaces the cached device whitelist. No-op after {@link destroy}. */
   cacheDevices(devices: readonly DeviceItem[]): void {
+    if (this._destroyed) return;
     this.devices.clear();
     for (const device of devices) this.devices.set(device.deviceId, device);
+  }
+
+  /** Lifecycle-contract alias for {@link cacheDevices}. */
+  setDevices(devices: readonly DeviceItem[]): void {
+    this.cacheDevices(devices);
   }
 
   listDevices(): DeviceItem[] {
@@ -88,6 +117,7 @@ export class Session {
   }
 
   setGrant(grant: PlaybackGrant): void {
+    if (this._destroyed) return;
     this.grants.set(grant.deviceId, grant);
   }
 
@@ -110,12 +140,35 @@ export class Session {
     return this.nowFn() - this.lastSeenAt >= ttlMs;
   }
 
-  registerStream(controller: AbortController): void {
+  /**
+   * Registers an active relay stream and returns its idempotent cleanup function.
+   *
+   * A request that resumes after an `await` may find the session already destroyed (logout or
+   * upstream `500713`). In that case the controller is aborted immediately and the returned
+   * cleanup is a no-op, so an orphaned stream can never keep running after the session dies.
+   */
+  registerStream(controller: AbortController): () => void {
+    if (this._destroyed) {
+      try {
+        controller.abort();
+      } catch {
+        // AbortController.abort() does not throw in Node, but cleanup must never fail.
+      }
+      return () => {};
+    }
     this.activeStreams.add(controller);
+    return () => this.unregisterStream(controller);
   }
 
   unregisterStream(controller: AbortController): void {
     this.activeStreams.delete(controller);
+  }
+
+  /** Invalidates the session forever: clears grants and aborts every active relay stream. */
+  destroy(): void {
+    this._destroyed = true;
+    this.grants.clear();
+    this.abortAllStreams();
   }
 
   /** Immediately aborts every relay fetch owned by this session. */
@@ -154,7 +207,7 @@ export class SessionStore {
     if (!sid) return null;
     const session = this.sessions.get(sid);
     if (!session) return null;
-    if (session.isExpired(this.ttlMs)) {
+    if (session.isDestroyed || session.isExpired(this.ttlMs)) {
       this.destroy(sid);
       return null;
     }
@@ -167,7 +220,7 @@ export class SessionStore {
     if (!sid) return false;
     const session = this.sessions.get(sid);
     if (!session) return false;
-    session.abortAllStreams();
+    session.destroy();
     this.sessions.delete(sid);
     return true;
   }
