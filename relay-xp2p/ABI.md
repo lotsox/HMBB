@@ -14,6 +14,10 @@ Reproduction commands (radare2 5.x):
 ```sh
 r2 -q -a arm -b 64 -e bin.relocs.apply=true \
    -c 's 0xb530; pd 400' /tmp/hmbb_analysis/apk/lib/arm64-v8a/libxnet-android.so
+# startAvRecvService / stopAvRecvService JNI wrappers (§11, §12)
+r2 -q -a arm -b 64 -e bin.relocs.apply=true \
+   -c 's 0xba68; pd 60; s 0xbbac; pd 40' \
+   /tmp/hmbb_analysis/apk/lib/arm64-v8a/libxnet-android.so
 r2 -q -a arm -b 64 -e bin.relocs.apply=true \
    -c 's 0x1fceb8; pd 300' /tmp/hmbb_analysis/apk/lib/arm64-v8a/libiot_video_demo.so
 readelf -r -W /tmp/hmbb_analysis/apk/lib/arm64-v8a/libiot_video_demo.so | grep sg_
@@ -25,6 +29,7 @@ The demo library exports the C symbols below directly (they are not hidden):
 setUserCallbackToXp2p  setCrossStunTurn  setStunServerToXp2p
 startService           setDeviceXp2pInfo delegateHttpFlv
 postCommandRequestSync stopService       setLogEnable
+startAvRecvService     stopAvRecvService
 ```
 
 `_ZdaPv` (`operator delete[](void*)`) is also exported and is what the JNI
@@ -302,7 +307,91 @@ void setLogEnable(bool console, bool file);
 JNI wrapper `0xbebc` normalises both Java booleans to `w0`/`w1` 0/1 and tail
 calls the native function.  C++ `bool` = one byte; use `ctypes.c_bool`.
 
-## 10. Threading and lifetime rules used by the relay
+## 11. `startAvRecvService` — file download from the SD card
+
+```c
+void startAvRecvService(const char *dev_id,
+                        const char *params,
+                        bool crypto);
+```
+
+Verified from the JNI wrapper in `libxnet-android.so` at `0xba68`:
+
+```text
+x0 = dev_id   (GetStringUTFChars of Java arg 1, "productId/deviceName")
+x1 = params   (GetStringUTFChars of Java arg 2, the FLV-style request path)
+x2 = crypto   (Java boolean arg 3, normalised to w2 = 0/1)
+```
+
+The wrapper tail-calls `startAvRecvService` and never reads `x0` afterwards:
+the return type is **`void`**.  The function only *starts* an asynchronous
+receive; it does not block until the file has arrived.
+
+`params` is the same relative request form the FLV proxy uses, with an
+`action=download` verb.  For the on-device recording index the camera answers
+to:
+
+```text
+ipc.flv?action=download&channel=0&file_name=record.db&offset=0
+```
+
+`crypto = true` asks the library to decrypt the chunks; the bytes delivered to
+`sg_recv_handle` are then the plaintext file contents.
+
+### How the bytes arrive
+
+The payload is **not** returned from `startAvRecvService`.  It is streamed
+through the process-global `recv_handle` that was installed with
+`setUserCallbackToXp2p` (stored in the `sg_recv_handle` slot, see §1):
+
+```text
+recv_handle(dev_id, data, data_len)   /* zero or more chunks, in file order */
+```
+
+Every chunk is tagged with the same `dev_id` that was passed to
+`startAvRecvService`, so a collector can key on it.  Each chunk is borrowed and
+must be copied (`ctypes.string_at`) before the callback returns.  There is no
+length prefix and no "chunk index": concatenate the chunks in arrival order.
+
+Completion is reported through the `msg_handle` / `sg_msg_handle` callback
+with an **event code of `0`** and the literal `detail` string:
+
+```text
+msg_handle(dev_id, 0, "download_finish")
+```
+
+The relay therefore treats `detail == "download_finish"` as the end-of-file
+marker and concatenates everything received before it.  A session-level
+disconnect (`1003`) or connect failure (`1005`) while a download is in flight
+means the transfer is dead; the partial byte stream must be discarded.
+
+## 12. `stopAvRecvService`
+
+```c
+int stopAvRecvService(const char *dev_id, void *req_id);
+```
+
+Verified from the JNI wrapper in `libxnet-android.so` at `0xbbac`:
+
+```text
+x0 = dev_id   (GetStringUTFChars of Java arg 1)
+x1 = req_id   (Java arg 2 -> a 64-bit handle, or 0 for NULL)
+```
+
+The wrapper converts the Java `long` to a pointer-sized `x1` and returns the
+native `int` in `w0`.  The second argument is a receive-handle obtained from a
+different (handle-returning) API variant; the APK always passes `0`/`null` and
+so does the relay:
+
+* **Always pass `NULL` for `req_id`.**  A non-null garbage value would be
+  dereferenced by the implementation as a request pointer.
+* Stop is **per `dev_id`** and cancels the in-flight receive for that device,
+  which is why the relay serialises downloads per device and calls it in a
+  `finally` block after every `startAvRecvService`.
+* The return value is informational (`0` on success); the relay ignores it on
+  the cleanup path so a failed stop never masks the original download error.
+
+## 13. Threading and lifetime rules used by the relay
 
 * `setUserCallbackToXp2p` is process-global.  Install the callbacks once before
   the first `startService`, and keep the `CFUNCTYPE` objects alive for the whole
@@ -318,3 +407,11 @@ calls the native function.  C++ `bool` = one byte; use `ctypes.c_bool`.
   native call.
 * `postCommandRequestSync`'s `out_buf` is owned by the caller after return and
   must be released with `_ZdaPv`.
+* `startAvRecvService` delivers its body through `sg_recv_handle` and signals
+  completion through `sg_msg_handle` (`detail == "download_finish"`, event
+  code `0`).  Both can fire on an arbitrary native thread.  The relay keeps
+  one active collector per `dev_id`, copies each chunk under the collector's
+  own lock (never under a lock held across a native call), caps the total at
+  32 MiB, and always follows `startAvRecvService` with
+  `stopAvRecvService(dev_id, NULL)` in a `finally` block.  Chunks that arrive
+  after the collector is closed are dropped.

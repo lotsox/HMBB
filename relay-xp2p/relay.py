@@ -6,6 +6,8 @@ used by ``gateway/src/media.ts``:
 
 * ``GET  /health``  -> ``{"ok": true, "mode": "native"|"mock", "activeDevices": [...]}``
 * ``GET  /live?productId=&deviceName=&xp2pInfo=&streamPath=``
+* ``GET  /records?productId=&deviceName=&xp2pInfo=``
+  -> ``{"ok": true, "gmZone": float, "dates": [...], "segments": [...], "events": [...], "empty": bool}``
 * ``POST /command`` with ``{productId, deviceName, xp2pInfo, cmdPayload, rawCommand?}``
 
 ``xp2pInfo`` and ``cmdPayload`` are credentials/payloads: they are never logged
@@ -22,9 +24,12 @@ import os
 import re
 import socket
 import socketserver
+import sqlite3
 import sys
+import tempfile
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -45,6 +50,7 @@ from xp2p_native import (
     Xp2pNativeError,
     Xp2pTimeoutError,
     Xp2pAdapter,
+    NullXp2pAdapter,
 )
 
 log = logging.getLogger("relay.http")
@@ -58,6 +64,20 @@ MAX_CONCURRENCY = 64
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 STREAM_PATH_PREFIX = "ipc.flv?"
+
+# SD-card recording index (record.db) download request.  Same relative FLV
+# request form as /live, with action=download instead of live/playback.
+RECORD_DB_REMOTE_PATH = (
+    "ipc.flv?action=download&channel=0&file_name=record.db&offset=0"
+)
+RECORD_DB_TIMEOUT_S = 20.0
+# Each video_1min row covers one minute of footage; the device stores the
+# segment end inclusive, hence 61 seconds, and adjacent rows are merged when
+# the gap between them is at most this many seconds.
+SEGMENT_ROW_SECONDS = 61
+SEGMENT_MERGE_GAP_SECONDS = 5
+# video_event.duration is clamped into this range for the derived endTime.
+EVENT_MAX_DURATION_SECONDS = 30
 
 _SAFE_STREAM_PATH_RE = re.compile(r"^ipc\.flv\?[A-Za-z0-9_.~%&=+:@/,\-?!$'()*;]*$")
 
@@ -143,6 +163,228 @@ def build_upstream_path(prefix_path: str, stream_path: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# SD-card recording index (record.db)
+# ---------------------------------------------------------------------------
+
+
+def _empty_record_index() -> dict[str, Any]:
+    return {
+        "gmZone": 0.0,
+        "dates": [],
+        "segments": [],
+        "events": [],
+        "empty": True,
+    }
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _coerce_int(value: Any) -> int | None:
+    """Accept ints, numeric strings and bools; reject anything else."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    if isinstance(value, bytes):
+        try:
+            return int(value.decode("ascii", errors="strict").strip())
+        except (ValueError, UnicodeDecodeError):
+            return None
+    return None
+
+
+def _coerce_float(value: Any, default: float = 0.0) -> float:
+    """Best-effort float for gm_zone; non-numeric values fall back to default."""
+    if isinstance(value, bool):
+        return float(value)
+    if isinstance(value, (int, float)):
+        result = float(value)
+    elif isinstance(value, str):
+        try:
+            result = float(value.strip())
+        except ValueError:
+            return default
+    elif isinstance(value, bytes):
+        try:
+            result = float(value.decode("ascii", errors="replace").strip())
+        except ValueError:
+            return default
+    else:
+        return default
+    if result != result or result in (float("inf"), float("-inf")):
+        return default
+    return result
+
+
+def _row_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _local_dates(start_ts: int, end_ts: int, gm_zone: float) -> set[str]:
+    """Local YYYY-MM-DD dates touched by ``[start_ts, end_ts]``.
+
+    Each row is rendered with its own ``gm_zone`` offset (hours).  A segment
+    that crosses local midnight contributes both dates.
+    """
+    try:
+        tz = timezone(timedelta(hours=gm_zone))
+    except (OverflowError, ValueError):  # absurd offset -> UTC
+        tz = timezone.utc
+    dates = set()
+    for ts in (start_ts, end_ts):
+        try:
+            dates.add(datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d"))
+        except (OverflowError, OSError, ValueError):
+            continue
+    return dates
+
+
+def parse_record_db(
+    db_bytes: bytes,
+    *,
+    max_segments: int = 20000,
+    max_events: int = 5000,
+) -> dict[str, Any]:
+    """Parse the device's SQLite ``record.db`` into a timeline index.
+
+    * ``video_1min(timestamp, gm_zone)``: one row per recorded minute.  Rows
+      are de-duplicated, sorted, each covers ``[ts, ts + 61]`` and consecutive
+      rows whose gap is ``<= 5`` seconds are merged into continuous
+      ``{"startTime", "endTime"}`` segments.
+    * ``video_event(timestamp, event_type, duration, details)``: the most
+      recent motion/sound/etc. events, newest first.
+
+    A zero-length payload yields an empty index; anything that is not a valid
+    SQLite database raises ``ValueError("invalid record.db")``.
+    """
+    if not db_bytes:
+        return _empty_record_index()
+
+    fd, path = tempfile.mkstemp(suffix=".db", prefix="record-")
+    conn: sqlite3.Connection | None = None
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(db_bytes)
+        try:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn.execute("PRAGMA trusted_schema = OFF")
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("invalid record.db") from exc
+        return _read_record_index(conn, max_segments, max_events)
+    except sqlite3.DatabaseError as exc:
+        # Header looks like SQLite but the pages/tables are corrupt.
+        raise ValueError("invalid record.db") from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:  # pragma: no cover - defensive
+                pass
+        try:
+            os.unlink(path)
+        except OSError:  # pragma: no cover - defensive
+            pass
+
+
+def _read_record_index(
+    conn: sqlite3.Connection, max_segments: int, max_events: int
+) -> dict[str, Any]:
+    segments: list[dict[str, int]] = []
+    dates: set[str] = set()
+    gm_zone = 0.0
+
+    if _table_exists(conn, "video_1min"):
+        # Per-row gm_zone: the response gmZone is the latest row's offset,
+        # while each row is rendered with its own offset for the date list.
+        rows: dict[int, float] = {}
+        try:
+            cursor = conn.execute(
+                "SELECT timestamp, gm_zone FROM video_1min ORDER BY timestamp ASC"
+            )
+            for ts_raw, zone_raw in cursor:
+                ts = _coerce_int(ts_raw)
+                if ts is None or ts <= 0:
+                    continue
+                rows[ts] = _coerce_float(zone_raw)
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("invalid record.db") from exc
+        ordered = sorted(rows)
+        if ordered:
+            gm_zone = rows[ordered[-1]]
+        current: dict[str, int] | None = None
+        for ts in ordered:
+            end = ts + SEGMENT_ROW_SECONDS
+            row_dates = _local_dates(ts, end, rows[ts])
+            if row_dates:
+                dates.update(row_dates)
+            if current is not None and ts <= current["endTime"] + SEGMENT_MERGE_GAP_SECONDS:
+                # Adjacent (or overlapping) minute: extend the running segment.
+                if end > current["endTime"]:
+                    current["endTime"] = end
+                continue
+            current = {"startTime": ts, "endTime": end}
+            segments.append(current)
+            if len(segments) >= max_segments:
+                break
+
+    events: list[dict[str, Any]] = []
+    if _table_exists(conn, "video_event"):
+        try:
+            cursor = conn.execute(
+                "SELECT timestamp, event_type, duration, details "
+                "FROM video_event ORDER BY timestamp DESC LIMIT ?",
+                (int(max_events),),
+            )
+            for ts_raw, ev_raw, dur_raw, det_raw in cursor:
+                ts = _coerce_int(ts_raw)
+                if ts is None:
+                    continue
+                duration = _coerce_int(dur_raw)
+                duration = 0 if duration is None else max(int(duration), 0)
+                events.append(
+                    {
+                        "timestamp": int(ts),
+                        "endTime": int(ts)
+                        + min(duration, EVENT_MAX_DURATION_SECONDS),
+                        "eventType": _row_text(ev_raw),
+                        "duration": duration,
+                        "details": _row_text(det_raw),
+                    }
+                )
+        except sqlite3.DatabaseError as exc:
+            raise ValueError("invalid record.db") from exc
+
+    return {
+        "gmZone": gm_zone,
+        "dates": sorted(dates, reverse=True),
+        "segments": segments,
+        "events": events,
+        "empty": len(segments) == 0 and len(events) == 0,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Small mock adapter (health-only; explicit --mode mock)
 # ---------------------------------------------------------------------------
 
@@ -185,6 +427,13 @@ class NullAdapter:
 
     def post_command_request_sync(self, dev_id: str, payload: bytes, timeout_us: int) -> str:
         raise Xp2pNativeError("mock mode has no native command transport")
+
+    def download_file(self, dev_id: str, remote_path: str, timeout_s: float = 20.0,
+                      max_bytes: int = 32 * 1024 * 1024) -> bytes:
+        # Same contract as xp2p_native.NullXp2pAdapter.
+        return NullXp2pAdapter().download_file(
+            dev_id, remote_path, timeout_s=timeout_s, max_bytes=max_bytes
+        )
 
     def stop_service(self, dev_id: str) -> None:
         return None
@@ -341,6 +590,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._handle_health()
         elif path == "/live":
             self._handle_live()
+        elif path == "/records":
+            self._handle_records()
         else:
             self._error(HTTPStatus.NOT_FOUND, "not found", "not_found")
 
@@ -511,6 +762,72 @@ class RelayHandler(BaseHTTPRequestHandler):
                     conn.close()
                 except Exception:
                     pass
+            if lease is not None:
+                lease.release()
+
+    # -- /records --------------------------------------------------------------
+
+    def _handle_records(self) -> None:
+        params = self._query_params()
+        required = ("productId", "deviceName", "xp2pInfo")
+        missing = [name for name in required if not params.get(name)]
+        if missing:
+            self._error(
+                HTTPStatus.BAD_REQUEST,
+                "missing required query parameter(s): " + ", ".join(missing),
+                "bad_request",
+            )
+            return
+
+        manager: SessionManager = self.server.manager
+        lease = None
+        try:
+            lease = manager.acquire_lease(
+                params["productId"], params["deviceName"], params["xp2pInfo"]
+            )
+            raw_bytes = self.server.adapter.download_file(
+                lease.dev_id, RECORD_DB_REMOTE_PATH, timeout_s=RECORD_DB_TIMEOUT_S
+            )
+            parsed = parse_record_db(raw_bytes)
+            self._send_json(HTTPStatus.OK, {"ok": True, **parsed})
+        except Xp2pTimeoutError:
+            self._error(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                "record index download timed out",
+                "record_timeout",
+            )
+        except ReadyTimeout:
+            self._error(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                "device session not ready",
+                "ready_timeout",
+            )
+        except ShuttingDown:
+            self._error(
+                HTTPStatus.SERVICE_UNAVAILABLE, "relay shutting down", "shutting_down"
+            )
+        except ValueError:
+            # parse_record_db rejected a corrupt / non-SQLite payload.  The
+            # message is static; never echo the bytes or the query string.
+            self._error(
+                HTTPStatus.BAD_GATEWAY, "invalid record.db", "invalid_record_db"
+            )
+        except Xp2pNativeError:
+            self._error(
+                HTTPStatus.BAD_GATEWAY,
+                "record index download failed",
+                "record_error",
+            )
+        except SessionFailed:
+            self._error(HTTPStatus.BAD_GATEWAY, "P2P failure", "p2p_failure")
+        except Xp2pError:
+            self._error(HTTPStatus.BAD_GATEWAY, "P2P failure", "p2p_failure")
+        except Exception as exc:
+            log.error("unhandled /records error (%s)", type(exc).__name__)
+            self._error(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "internal error", "internal"
+            )
+        finally:
             if lease is not None:
                 lease.release()
 
