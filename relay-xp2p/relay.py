@@ -440,12 +440,34 @@ class RelayHandler(BaseHTTPRequestHandler):
             self.wfile.flush()
 
             stopping = self.server.stopping
-            while not stopping.is_set():
-                chunk = upstream.read1(STREAM_CHUNK)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            total_bytes = 0
+            head_hex = ""
+            end_reason = "eof"
+            try:
+                while not stopping.is_set():
+                    chunk = upstream.read1(STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    if not head_hex:
+                        head_hex = chunk[:32].hex()
+                    total_bytes += len(chunk)
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                if stopping.is_set():
+                    end_reason = "stopping"
+            except (BrokenPipeError, ConnectionResetError):
+                end_reason = "downstream_closed"
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                end_reason = f"io_error:{type(exc).__name__}"
+                raise
+            finally:
+                log.info(
+                    "FLV stream finished: bytes=%d reason=%s head=%s",
+                    total_bytes,
+                    end_reason,
+                    head_hex or "<empty>",
+                )
         except ReadyTimeout:
             if not headers_sent:
                 self._error(

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
-import flvjs from "flv.js";
+import mpegts from "mpegts.js";
 import { ApiError, describeError, getLiveStream, IS_MOCK, sendCommand } from "../api";
 import Icon from "../components/Icon.vue";
 import type { IconName } from "../icons";
@@ -64,7 +64,7 @@ const resolution = ref("");
 const muted = ref(true);
 const videoEl = ref<HTMLVideoElement | null>(null);
 
-let player: flvjs.Player | null = null;
+let player: mpegts.Player | null = null;
 let connectSeq = 0;
 let clockTimer: number | undefined;
 
@@ -123,21 +123,29 @@ function isAutoplayBlocked(err: unknown): boolean {
   return err instanceof Error && (err.name === "NotAllowedError" || err.name === "SecurityError");
 }
 
-interface FlvErrorInfo {
+interface PlayerErrorInfo {
   code?: number;
   statusCode?: number;
   msg?: string;
 }
 
 /**
- * flv.js surfaces loader failures as `(errorType, detail, info)`. A 502 from the gateway
- * `/live/` route means the Android relay is down, not a generic transient stream drop.
+ * mpegts.js surfaces loader failures as `(errorType, detail, info)`. A 502 from the gateway
+ * `/live/` route means the local XP2P relay is down, not a generic transient stream drop.
  */
-function isRelayUnavailable(errType: string, info?: FlvErrorInfo): boolean {
+function isRelayUnavailable(errType: string, info?: PlayerErrorInfo): boolean {
   const status = Number(info?.statusCode ?? info?.code);
   if (status === 502) return true;
-  if (errType !== flvjs.ErrorTypes.NETWORK_ERROR) return false;
+  if (errType !== mpegts.ErrorTypes.NETWORK_ERROR) return false;
   return status === -1 || status === 19 || status === 0 || /network error/i.test(info?.msg ?? "");
+}
+
+function isCodecUnsupported(errType: string, errDetail: string): boolean {
+  if (errType !== mpegts.ErrorTypes.MEDIA_ERROR) return false;
+  return (
+    errDetail === mpegts.ErrorDetails.MEDIA_CODEC_UNSUPPORTED ||
+    errDetail === mpegts.ErrorDetails.MEDIA_MSE_ERROR
+  );
 }
 
 function attachPlayer(url: string, seq: number): void {
@@ -148,15 +156,34 @@ function attachPlayer(url: string, seq: number): void {
     return;
   }
 
-  const p = flvjs.createPlayer({ type: "flv", url, isLive: true });
+  const p = mpegts.createPlayer(
+    { type: "flv", url, isLive: true },
+    {
+      enableWorker: false,
+      enableStashBuffer: false,
+      liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: 2.0,
+      liveBufferLatencyMinRemain: 0.5,
+      autoCleanupSourceBuffer: true,
+    },
+  );
   player = p;
 
-  const fail = (relayUnavailable = false): void => {
-    if (seq !== connectSeq) return;
-    teardownPlayer();
-    if (relayUnavailable) {
+  let failed = false;
+  const fail = (kind: "disconnected" | "relay" | "codec" = "disconnected"): void => {
+    if (failed || seq !== connectSeq) return;
+    failed = true;
+    // Defer destroy out of mpegts.js's synchronous event dispatch to avoid null-emitter exceptions.
+    window.setTimeout(() => {
+      if (player === p) teardownPlayer();
+    }, 0);
+    if (kind === "relay") {
       disconnectTitle.value = "本地视频中继不可达";
       disconnectMessage.value = RELAY_UNAVAILABLE_MESSAGE;
+    } else if (kind === "codec") {
+      disconnectTitle.value = "浏览器不支持 H.265/HEVC 视频解码";
+      disconnectMessage.value =
+        "摄像头输出 H.265/HEVC 视频流，当前浏览器未启用 HEVC 硬解（请开启浏览器硬件加速或使用支持 HEVC 的 Chrome / Edge）";
     } else {
       disconnectTitle.value = "视频流已断开";
       disconnectMessage.value = "请检查网络或设备状态后重新连接";
@@ -164,22 +191,28 @@ function attachPlayer(url: string, seq: number): void {
     view.value = "disconnected";
   };
 
-  p.on(flvjs.Events.ERROR, (errType: string, errDetail: string, info?: FlvErrorInfo) => {
-    console.warn("[flv] 播放错误:", errType, errDetail, info);
-    fail(isRelayUnavailable(errType, info));
+  p.on(mpegts.Events.ERROR, (errType: string, errDetail: string, info?: PlayerErrorInfo) => {
+    console.warn("[mpegts] 播放错误:", errType, errDetail, info);
+    if (isRelayUnavailable(errType, info)) {
+      fail("relay");
+    } else if (isCodecUnsupported(errType, errDetail)) {
+      fail("codec");
+    } else {
+      fail("disconnected");
+    }
   });
-  p.on(flvjs.Events.LOADING_COMPLETE, () => {
-    console.info("[flv] 直播流已结束");
-    fail();
+  p.on(mpegts.Events.LOADING_COMPLETE, () => {
+    console.info("[mpegts] 直播流已结束");
+    fail("disconnected");
   });
-  p.on(flvjs.Events.MEDIA_INFO, (info: { width?: number; height?: number } | null) => {
+  p.on(mpegts.Events.MEDIA_INFO, (info: { width?: number; height?: number } | null) => {
     if (info?.width && info?.height) resolution.value = `${info.width}×${info.height}`;
   });
 
   video.muted = muted.value;
   p.attachMediaElement(video);
   p.load();
-  // flv.js types `play()` as `void | Promise<void>`; normalize so rejections are always handled.
+  // mpegts.js types `play()` as `void | Promise<void>`; normalize so rejections are always handled.
   Promise.resolve(p.play()).catch((err: unknown) => {
     if (seq !== connectSeq) return;
     if (isAutoplayBlocked(err)) view.value = "paused";
@@ -209,7 +242,7 @@ async function connect(): Promise<void> {
       return;
     }
 
-    if (!flvjs.isSupported()) {
+    if (!mpegts.isSupported()) {
       view.value = "error";
       errorMessage.value = "当前浏览器不支持 FLV 直播，请使用 Chrome / Edge 等现代浏览器";
       return;
