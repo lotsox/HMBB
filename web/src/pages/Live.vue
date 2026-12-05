@@ -765,6 +765,16 @@ async function movePtz(direction: PtzDirection): Promise<void> {
 
       <div class="topbar__spacer" />
 
+      <button
+        v-if="!device || device.protocol === 'tencent'"
+        class="btn btn--ghost btn--sm"
+        type="button"
+        @click="navigate(routes.playback(props.deviceId))"
+      >
+        <Icon name="history" :size="16" />
+        <span>录像回放</span>
+      </button>
+
       <SegmentedControl v-model="quality" :options="qualityOptions" aria-label="清晰度" class="live__quality" />
     </header>
 

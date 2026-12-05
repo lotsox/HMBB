@@ -6,6 +6,8 @@ import type {
   DeviceItem,
   LiveQuality,
   LiveResponse,
+  PlaybackRecordsResponse,
+  PlaybackStreamResponse,
   SessionInfo,
   TrackMode,
 } from "./types";
@@ -142,6 +144,18 @@ const httpApi = {
       method: "POST",
       body: JSON.stringify(command),
     });
+  },
+
+  async playbackRecords(deviceId: string): Promise<PlaybackRecordsResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<PlaybackRecordsResponse>(`/devices/${id}/playback/records`);
+  },
+
+  async playbackStream(deviceId: string, startTime: number): Promise<PlaybackStreamResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<PlaybackStreamResponse>(
+      `/devices/${id}/playback/stream?startTime=${encodeURIComponent(String(Math.floor(startTime)))}`,
+    );
   },
 };
 
@@ -288,10 +302,57 @@ export const mockApi = {
         next.led = command.enabled;
         break;
       case "ptz":
+      case "playback_speed":
         break;
     }
     mockSettings.set(deviceId, next);
-    return { ok: true, relayed: true };
+    return { ok: true, relayed: true, confirmed: true };
+  },
+
+  async playbackRecords(deviceId: string): Promise<PlaybackRecordsResponse> {
+    await jitter(350);
+    const device = findMockDevice(deviceId);
+    if (!device.online) throw new ApiError(409, "offline", "设备离线");
+    if (device.protocol !== "tencent") {
+      return { ok: true, mode: "tutk", reason: "protocol_unsupported" };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    const today = new Date().toISOString().slice(0, 10);
+    return {
+      ok: true,
+      mode: "tencent",
+      gmZone: 8,
+      dates: [today],
+      segments: [
+        { startTime: nowSec - 7200, endTime: nowSec - 5400 },
+        { startTime: nowSec - 3600, endTime: nowSec - 600 },
+      ],
+      events: [
+        {
+          timestamp: nowSec - 2400,
+          endTime: nowSec - 2370,
+          eventType: "cry",
+          duration: 30,
+          details: "宝宝哭声提醒",
+        },
+      ],
+      empty: false,
+    };
+  },
+
+  async playbackStream(deviceId: string, startTime: number): Promise<PlaybackStreamResponse> {
+    await jitter(300);
+    const device = findMockDevice(deviceId);
+    if (!device.online) throw new ApiError(409, "offline", "设备离线");
+    const ts = Math.floor(startTime);
+    return {
+      ok: true,
+      mode: "tencent",
+      startTime: ts,
+      streamUrl: `/playback/${encodeURIComponent(deviceId)}.flv?grant=mock-grant`,
+      downloadUrl: `/playback/${encodeURIComponent(deviceId)}/download?grant=mock-grant`,
+      expiresIn: 60,
+    };
   },
 
   settings(deviceId: string): MockSettings {
@@ -321,3 +382,9 @@ export const getLiveStream = (deviceId: string, quality: LiveQuality): Promise<L
 
 export const sendCommand = (deviceId: string, command: CameraCommand): Promise<CommandOkResponse> =>
   IS_MOCK ? mockApi.command(deviceId, command) : httpApi.command(deviceId, command);
+
+export const getPlaybackRecords = (deviceId: string): Promise<PlaybackRecordsResponse> =>
+  IS_MOCK ? mockApi.playbackRecords(deviceId) : httpApi.playbackRecords(deviceId);
+
+export const getPlaybackStream = (deviceId: string, startTime: number): Promise<PlaybackStreamResponse> =>
+  IS_MOCK ? mockApi.playbackStream(deviceId, startTime) : httpApi.playbackStream(deviceId, startTime);

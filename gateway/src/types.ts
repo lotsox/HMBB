@@ -60,6 +60,31 @@ export interface PlaybackGrant {
   p2pDeviceName: string;
   quality: QualityLevel;
   expiresAt: number;
+  /** Grants without `mode` (or `mode === "live"`) are live-only; `"playback"` grants are playback-only. */
+  mode?: "live" | "playback";
+  /** Authorized Unix start timestamp in seconds when `mode === "playback"`. */
+  startTime?: number;
+}
+
+export interface PlaybackSegment {
+  startTime: number;
+  endTime: number;
+}
+
+export interface PlaybackEvent {
+  timestamp: number;
+  endTime: number;
+  eventType: string;
+  duration: number;
+  details: string;
+}
+
+export interface PlaybackRecordsResult {
+  gmZone: number;
+  dates: string[];
+  segments: PlaybackSegment[];
+  events: PlaybackEvent[];
+  empty: boolean;
 }
 
 /** Allowed quality levels, re-exported for route validation. */

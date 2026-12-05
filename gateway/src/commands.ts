@@ -38,10 +38,20 @@ export type CameraCommand =
   /** `DISABLE_LOGO_DISP,<0|1>` -- 1 = watermark hidden. */
   | { type: "watermark"; disabled: boolean }
   /** `SET_LED,<1|0>` -- 1 = LED on. */
-  | { type: "led"; enabled: boolean };
+  | { type: "led"; enabled: boolean }
+  /** `tencentP2P_set_speed,<1|2|4>` on channel 1 (playback stream speed). */
+  | { type: "playback_speed"; speed: 1 | 2 | 4 };
 
-/** Default channel used by every baby2/3/4 call site. */
+/** Default channel used by every baby2/3/4 live control call site. */
 export const DEFAULT_CHANNEL = 0;
+
+/** Playback channel used by `Baby2PlayBackActivity` (`playFile` and `tencentP2P_set_speed`). */
+export const PLAYBACK_CHANNEL = 1;
+
+/** Returns the XP2P channel for a given command (`1` for playback speed, `0` for all live controls). */
+export function commandChannel(cmd: CameraCommand): number {
+  return cmd.type === "playback_speed" ? PLAYBACK_CHANNEL : DEFAULT_CHANNEL;
+}
 
 /** Default quality of the main live view (`TencentIOT.SUPER_2K`, slash-stripped). */
 export const DEFAULT_QUALITY: QualityLevel = "super2k";
@@ -80,6 +90,8 @@ export function buildCommandMessage(cmd: CameraCommand, phone: string): string {
       return `DISABLE_LOGO_DISP,${cmd.disabled ? 1 : 0}`;
     case "led":
       return `SET_LED,${cmd.enabled ? 1 : 0}`;
+    case "playback_speed":
+      return `tencentP2P_set_speed,${cmd.speed}`;
     default: {
       // Exhaustiveness guard: `cmd` is `never` here, so this fails to compile if a new
       // CameraCommand variant is added without a case above.
@@ -109,7 +121,7 @@ export function buildXp2pCmdPayload(
   cmd: CameraCommand,
   phone: string,
   deviceId: string,
-  channel: number = DEFAULT_CHANNEL,
+  channel: number = commandChannel(cmd),
 ): string {
   const sendMsg = buildCommandMessage(cmd, phone);
   const encrypted = encryptDeviceCommand(sendMsg, deviceId);
@@ -129,4 +141,17 @@ export function buildXp2pLiveUrl(
   channel: number = DEFAULT_CHANNEL,
 ): string {
   return `ipc.flv?action=live&channel=${channel}&quality=${quality}&user_args=${deviceId}`;
+}
+
+/**
+ * Matches `StreamUtils.getPlayback(channel, startTimeSec, endTimeParam, null)` as invoked by
+ * `Baby2PlayBackActivity.F2` (`channel = 1`, `end_time = 2`):
+ * `ipc.flv?action=playback&channel=1&start_time=${startTimeSec}&end_time=2`.
+ */
+export function buildXp2pPlaybackUrl(
+  startTimeSec: number,
+  endTimeParam = 2,
+  channel: number = PLAYBACK_CHANNEL,
+): string {
+  return `ipc.flv?action=playback&channel=${channel}&start_time=${Math.floor(startTimeSec)}&end_time=${endTimeParam}`;
 }

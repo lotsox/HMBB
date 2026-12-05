@@ -4,12 +4,14 @@ export type Route =
   | { name: "login" }
   | { name: "devices" }
   | { name: "live"; deviceId: string }
+  | { name: "playback"; deviceId: string }
   | { name: "not-found"; path: string };
 
 export const routes = {
   login: "/login",
   devices: "/devices",
   live: (deviceId: string): string => `/live/${encodeURIComponent(deviceId)}`,
+  playback: (deviceId: string): string => `/playback/${encodeURIComponent(deviceId)}`,
 } as const;
 
 function safeDecode(segment: string): string {
@@ -32,6 +34,7 @@ export function parseHash(hash: string = window.location.hash): Route {
   if (head === "login" && segments.length === 1) return { name: "login" };
   if (head === "devices" && segments.length === 1) return { name: "devices" };
   if (head === "live" && segments.length === 2 && second) return { name: "live", deviceId: second };
+  if (head === "playback" && segments.length === 2 && second) return { name: "playback", deviceId: second };
 
   return { name: "not-found", path: `/${segments.join("/")}` };
 }

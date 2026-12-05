@@ -36,7 +36,43 @@ export type CameraCommand =
   | { type: "sleep_tracking"; enabled: boolean }
   | { type: "flip"; axis: FlipAxis; enabled: boolean }
   | { type: "watermark"; disabled: boolean }
-  | { type: "led"; enabled: boolean };
+  | { type: "led"; enabled: boolean }
+  | { type: "playback_speed"; speed: PlaybackSpeed };
+
+export type PlaybackSpeed = 1 | 2 | 4;
+
+export interface PlaybackSegment {
+  startTime: number;
+  endTime: number;
+}
+
+export interface PlaybackEvent {
+  timestamp: number;
+  endTime: number;
+  eventType: string;
+  duration: number;
+  details: string;
+}
+
+export interface PlaybackRecordsResponse {
+  ok: true;
+  mode: "tencent" | "tutk";
+  reason?: string;
+  gmZone?: number;
+  dates?: string[];
+  segments?: PlaybackSegment[];
+  events?: PlaybackEvent[];
+  empty?: boolean;
+}
+
+export interface PlaybackStreamResponse {
+  ok: true;
+  mode: "tencent";
+  startTime: number;
+  streamUrl: string;
+  downloadUrl: string;
+  expiresIn: number;
+}
 
 export interface LiveTencentResponse {
   ok: true;

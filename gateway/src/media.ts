@@ -8,10 +8,16 @@
  * `{ ok: true, response }` carrying the raw device answer, which is classified into a
  * {@link RelayCommandOutcome}.
  */
-import { Readable } from "node:stream";
+import { Readable, Transform, type TransformCallback } from "node:stream";
 
-import { buildXp2pLiveUrl, type QualityLevel } from "./commands.js";
-import type { DeviceItem, PlaybackGrant } from "./types.js";
+import { buildXp2pLiveUrl, buildXp2pPlaybackUrl, type QualityLevel } from "./commands.js";
+import type {
+  DeviceItem,
+  PlaybackEvent,
+  PlaybackGrant,
+  PlaybackRecordsResult,
+  PlaybackSegment,
+} from "./types.js";
 
 export const DEFAULT_RELAY_ORIGIN = "http://127.0.0.1:19001";
 
@@ -274,4 +280,249 @@ export function relayTargetFor(device: DeviceItem, xp2pInfo: string): {
     p2pDeviceName: device.p2pDeviceName,
     xp2pInfo,
   };
+}
+
+export interface RelayTarget {
+  productId: string;
+  p2pDeviceName: string;
+  xp2pInfo: string;
+}
+
+export function buildRelayRecordsUrl(relayOrigin: string, target: RelayTarget): URL {
+  const url = new URL(joinRelay(relayOrigin, "records"));
+  url.searchParams.set("productId", target.productId);
+  url.searchParams.set("deviceName", target.p2pDeviceName);
+  url.searchParams.set("xp2pInfo", target.xp2pInfo);
+  return url;
+}
+
+export async function fetchRelayRecords(
+  fetchFn: FetchFn,
+  relayOrigin: string,
+  target: RelayTarget,
+  signal?: AbortSignal,
+): Promise<PlaybackRecordsResult> {
+  const url = buildRelayRecordsUrl(relayOrigin, target);
+  let response: Response;
+  try {
+    response = await fetchFn(url, { signal, headers: { Accept: "application/json" } });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new RelayError("无法连接本地视频中继");
+  }
+  if (!response.ok) {
+    throw new RelayError(`获取录像索引失败（HTTP ${response.status}）`, response.status);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await response.text());
+  } catch {
+    throw new RelayError("本地中继返回了无效的录像索引格式", 502);
+  }
+  if (
+    !isPlainObject(parsed) ||
+    parsed.ok !== true ||
+    !Array.isArray(parsed.dates) ||
+    !Array.isArray(parsed.segments) ||
+    !Array.isArray(parsed.events)
+  ) {
+    throw new RelayError("本地中继返回了无效的录像索引格式", 502);
+  }
+
+  const dates = parsed.dates.filter((d): d is string => typeof d === "string");
+  const segments: PlaybackSegment[] = [];
+  for (const item of parsed.segments) {
+    if (
+      isPlainObject(item) &&
+      typeof item.startTime === "number" &&
+      typeof item.endTime === "number"
+    ) {
+      segments.push({ startTime: item.startTime, endTime: item.endTime });
+    }
+  }
+  const events: PlaybackEvent[] = [];
+  for (const item of parsed.events) {
+    if (isPlainObject(item) && typeof item.timestamp === "number") {
+      events.push({
+        timestamp: item.timestamp,
+        endTime: typeof item.endTime === "number" ? item.endTime : item.timestamp,
+        eventType: typeof item.eventType === "string" ? item.eventType : "",
+        duration: typeof item.duration === "number" ? item.duration : 0,
+        details: typeof item.details === "string" ? item.details : "",
+      });
+    }
+  }
+  return {
+    gmZone: typeof parsed.gmZone === "number" ? parsed.gmZone : 0,
+    dates,
+    segments,
+    events,
+    empty: Boolean(parsed.empty) || (segments.length === 0 && events.length === 0),
+  };
+}
+
+export interface RelayPlaybackRequest extends RelayTarget {
+  startTime: number;
+}
+
+export function buildRelayPlaybackUrl(relayOrigin: string, request: RelayPlaybackRequest): URL {
+  const url = new URL(joinRelay(relayOrigin, "live"));
+  url.searchParams.set("productId", request.productId);
+  url.searchParams.set("deviceName", request.p2pDeviceName);
+  url.searchParams.set("xp2pInfo", request.xp2pInfo);
+  url.searchParams.set("streamPath", buildXp2pPlaybackUrl(request.startTime));
+  return url;
+}
+
+export async function fetchRelayPlayback(
+  fetchFn: FetchFn,
+  relayOrigin: string,
+  grant: PlaybackGrant,
+  startTime: number,
+  signal: AbortSignal,
+): Promise<Response> {
+  const url = buildRelayPlaybackUrl(relayOrigin, {
+    productId: grant.productId,
+    p2pDeviceName: grant.p2pDeviceName,
+    xp2pInfo: grant.xp2pInfo,
+    startTime,
+  });
+
+  try {
+    const response = await fetchFn(url, { signal, headers: { Accept: "video/x-flv,*/*" } });
+    if (!response.ok || !response.body) {
+      throw new RelayError(`本地中继未就绪（HTTP ${response.status}）`, response.status);
+    }
+    return response;
+  } catch (error) {
+    if (error instanceof RelayError) throw error;
+    if (signal.aborted) throw error;
+    throw new RelayError("无法连接本地视频中继");
+  }
+}
+
+export interface FlvDurationLimiterOptions {
+  durationSec: number;
+  maxBytes?: number;
+  onLimitReached?: () => void;
+}
+
+const DEFAULT_MAX_FLV_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+const MAX_FLV_TAG_DATA_SIZE = 16 * 1024 * 1024;
+
+/**
+ * Pure-Node FLV tag-boundary duration & byte limiter.
+ *
+ * Honors FLV `DataOffset` (bytes 5..8), parses each 11-byte tag header + payload + 4-byte
+ * `PreviousTagSize`, checks byte and duration budgets *before* emitting a full tag, and discards
+ * any incomplete trailing tag on EOF so the downloaded `.flv` file is always cleanly framed.
+ */
+export function createFlvDurationLimiter(options: FlvDurationLimiterOptions): Transform {
+  const durationMs = Math.max(1, options.durationSec) * 1_000;
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_FLV_DOWNLOAD_BYTES;
+  const onLimitReached = options.onLimitReached;
+
+  let buf: Buffer = Buffer.alloc(0);
+  let headerEmitted = false;
+  let bytesWritten = 0;
+  let firstMediaTsMs: number | null = null;
+  let stopped = false;
+
+  const stopCleanly = (stream: Transform): void => {
+    if (stopped) return;
+    stopped = true;
+    buf = Buffer.alloc(0);
+    onLimitReached?.();
+    stream.push(null);
+  };
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback) {
+      if (stopped) {
+        callback();
+        return;
+      }
+
+      buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+
+      if (!headerEmitted) {
+        if (buf.length < 9) {
+          callback();
+          return;
+        }
+        if (buf[0] !== 0x46 || buf[1] !== 0x4c || buf[2] !== 0x56) {
+          callback(new Error("Invalid FLV header"));
+          return;
+        }
+        const dataOffset = buf.readUInt32BE(5);
+        if (dataOffset < 9 || dataOffset > 1024) {
+          callback(new Error("Invalid FLV DataOffset"));
+          return;
+        }
+        const prefixLen = dataOffset + 4; // FLV header + PreviousTagSize0
+        if (buf.length < prefixLen) {
+          callback();
+          return;
+        }
+        if (prefixLen > maxBytes) {
+          stopCleanly(this);
+          callback();
+          return;
+        }
+        this.push(buf.subarray(0, prefixLen));
+        bytesWritten += prefixLen;
+        buf = buf.subarray(prefixLen);
+        headerEmitted = true;
+      }
+
+      while (!stopped && buf.length >= 11) {
+        const tagType = buf[0] as number;
+        const dataSize = ((buf[1] as number) << 16) | ((buf[2] as number) << 8) | (buf[3] as number);
+        if (dataSize > MAX_FLV_TAG_DATA_SIZE) {
+          callback(new Error("FLV tag exceeds maximum size"));
+          return;
+        }
+        const totalTagBytes = 11 + dataSize + 4;
+        if (buf.length < totalTagBytes) break;
+
+        const tsMs =
+          ((((buf[7] as number) << 24) |
+            ((buf[4] as number) << 16) |
+            ((buf[5] as number) << 8) |
+            (buf[6] as number)) >>>
+            0);
+
+        const isMediaTag = tagType === 8 || tagType === 9;
+        if (isMediaTag && tsMs > 0) {
+          if (firstMediaTsMs === null) {
+            firstMediaTsMs = tsMs;
+          } else {
+            const elapsedMs = tsMs >= firstMediaTsMs ? tsMs - firstMediaTsMs : 0;
+            if (elapsedMs >= durationMs) {
+              stopCleanly(this);
+              callback();
+              return;
+            }
+          }
+        }
+
+        if (bytesWritten + totalTagBytes > maxBytes) {
+          stopCleanly(this);
+          callback();
+          return;
+        }
+
+        this.push(buf.subarray(0, totalTagBytes));
+        bytesWritten += totalTagBytes;
+        buf = buf.subarray(totalTagBytes);
+      }
+
+      callback();
+    },
+    flush(callback: TransformCallback) {
+      // Discard any trailing incomplete tag so the saved FLV ends cleanly on a tag boundary.
+      buf = Buffer.alloc(0);
+      callback();
+    },
+  });
 }

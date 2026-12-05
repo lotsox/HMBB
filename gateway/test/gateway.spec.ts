@@ -38,6 +38,7 @@ interface FakeWorld {
   statusStatus: number;
   relayLive: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
   relayCommand: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
+  relayRecords: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
 }
 
 function rawDevices(): Record<string, unknown>[] {
@@ -128,6 +129,23 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
         headers: { "content-type": "video/x-flv" },
       }),
     relayCommand: () => jsonResponse({ ok: true, response: "" }),
+    relayRecords: () =>
+      jsonResponse({
+        ok: true,
+        gmZone: 8,
+        dates: ["2026-12-05"],
+        segments: [{ startTime: 1700000000, endTime: 1700000300 }],
+        events: [
+          {
+            timestamp: 1700000060,
+            endTime: 1700000090,
+            eventType: "cry",
+            duration: 30,
+            details: "baby cry",
+          },
+        ],
+        empty: false,
+      }),
   };
 
   const fetchFn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
@@ -181,6 +199,7 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
     if (url.origin === "http://127.0.0.1:8788") {
       if (url.pathname === "/live") return world.relayLive(call, init);
       if (url.pathname === "/command") return world.relayCommand(call, init);
+      if (url.pathname === "/records") return world.relayRecords(call, init);
     }
 
     return jsonResponse({ error: "unexpected fetch" }, 500);
@@ -1394,5 +1413,174 @@ describe("SMS verification login flow", () => {
     const params = decodeEncrypted(call!.body);
     expect(params.code).toBe("654321");
     expect(params.reqType).toBe("1");
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 7. SD-card playback & FLV clip download                             */
+/* ------------------------------------------------------------------ */
+
+function buildSyntheticFlv(tags: Array<{ type: number; tsMs: number; payload: Buffer }>): Buffer {
+  const header = Buffer.from([0x46, 0x4c, 0x56, 0x01, 0x05, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00]);
+  const parts: Buffer[] = [header];
+  for (const tag of tags) {
+    const size = tag.payload.length;
+    const tagHeader = Buffer.alloc(11);
+    tagHeader[0] = tag.type & 0xff;
+    tagHeader[1] = (size >> 16) & 0xff;
+    tagHeader[2] = (size >> 8) & 0xff;
+    tagHeader[3] = size & 0xff;
+    tagHeader[4] = (tag.tsMs >> 16) & 0xff;
+    tagHeader[5] = (tag.tsMs >> 8) & 0xff;
+    tagHeader[6] = tag.tsMs & 0xff;
+    tagHeader[7] = (tag.tsMs >>> 24) & 0xff;
+    const prevSize = Buffer.alloc(4);
+    prevSize.writeUInt32BE(11 + size, 0);
+    parts.push(tagHeader, tag.payload, prevSize);
+  }
+  return Buffer.concat(parts);
+}
+
+describe("SD-card playback & clip download", () => {
+  it("GET /api/devices/:id/playback/records fetches and returns SD-card index", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const res = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/playback/records",
+      headers: { cookie },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({
+      ok: true,
+      mode: "tencent",
+      gmZone: 8,
+      dates: ["2026-12-05"],
+      segments: [{ startTime: 1700000000, endTime: 1700000300 }],
+      events: [
+        {
+          timestamp: 1700000060,
+          endTime: 1700000090,
+          eventType: "cry",
+          duration: 30,
+          details: "baby cry",
+        },
+      ],
+      empty: false,
+    });
+    expect(relayCalls(h.world, "/records")).toHaveLength(1);
+  });
+
+  it("isolates live grants from playback routes and playback grants from live routes", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const liveRes = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/live?quality=high",
+      headers: { cookie },
+    });
+    const liveGrant = new URL(liveRes.json().streamUrl, "http://localhost").searchParams.get("grant");
+
+    // Live grant MUST be rejected on /playback/:id.flv
+    const wrongPlayback = await h.app.inject({
+      method: "GET",
+      url: `/playback/DEV-TENCENT.flv?grant=${liveGrant}`,
+      headers: { cookie },
+    });
+    expect(wrongPlayback.statusCode).toBe(403);
+
+    const pbRes = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/playback/stream?startTime=1700000000",
+      headers: { cookie },
+    });
+    expect(pbRes.statusCode).toBe(200);
+    const pbBody = pbRes.json();
+    const pbGrant = new URL(pbBody.streamUrl, "http://localhost").searchParams.get("grant");
+
+    // Playback grant MUST be rejected on /live/:id.flv
+    const wrongLive = await h.app.inject({
+      method: "GET",
+      url: `/live/DEV-TENCENT.flv?grant=${pbGrant}`,
+      headers: { cookie },
+    });
+    expect(wrongLive.statusCode).toBe(403);
+
+    // Playback grant succeeds on /playback/:id.flv with exact streamPath
+    const okPb = await h.app.inject({
+      method: "GET",
+      url: pbBody.streamUrl,
+      headers: { cookie },
+    });
+    expect(okPb.statusCode).toBe(200);
+    const liveRelayCall = relayCalls(h.world, "/live")[0];
+    expect(liveRelayCall.url.searchParams.get("streamPath")).toBe(
+      "ipc.flv?action=playback&channel=1&start_time=1700000000&end_time=2",
+    );
+  });
+
+  it("GET /playback/:id/download cuts cleanly on FLV tag boundary at requested duration", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const fullFlv = buildSyntheticFlv([
+      { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+      { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+      { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+      { type: 9, tsMs: 10_999, payload: Buffer.from("v9") },
+      { type: 9, tsMs: 11_000, payload: Buffer.from("v10-cut") },
+      { type: 9, tsMs: 20_000, payload: Buffer.from("v19-cut") },
+    ]);
+    const expectedCut = buildSyntheticFlv([
+      { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+      { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+      { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+      { type: 9, tsMs: 10_999, payload: Buffer.from("v9") },
+    ]);
+
+    h.world.relayLive = () =>
+      new Response(new Uint8Array(fullFlv), {
+        status: 200,
+        headers: { "content-type": "video/x-flv" },
+      });
+
+    const pbRes = await h.app.inject({
+      method: "GET",
+      url: "/api/devices/DEV-TENCENT/playback/stream?startTime=1700000000",
+      headers: { cookie },
+    });
+    const downloadUrl = pbRes.json().downloadUrl as string;
+
+    const dlRes = await h.app.inject({
+      method: "GET",
+      url: `${downloadUrl}&duration=10`,
+      headers: { cookie },
+    });
+    expect(dlRes.statusCode).toBe(200);
+    expect(dlRes.headers["content-type"]).toBe("video/x-flv");
+    expect(dlRes.headers["content-disposition"]).toContain("hmbb-playback-1700000000-10s.flv");
+    expect(dlRes.rawPayload.equals(expectedCut)).toBe(true);
+  });
+
+  it("POST /api/devices/:id/command sends playback_speed on channel=1", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const res = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/command",
+      headers: { cookie },
+      payload: { type: "playback_speed", speed: 2 },
+    });
+    expect(res.statusCode).toBe(200);
+    const relayBody = JSON.parse(relayCalls(h.world, "/command")[0].body) as Record<string, string>;
+    expect(relayBody.rawCommand).toBe("tencentP2P_set_speed,2");
+    expect(relayBody.cmdPayload).toContain("action=user_define&channel=1&cmd=");
   });
 });

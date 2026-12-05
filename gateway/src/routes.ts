@@ -16,7 +16,11 @@ import {
 import {
   type RelayCommandOutcome,
   RelayError,
+  createFlvDurationLimiter,
   fetchRelayLive,
+  fetchRelayPlayback,
+  fetchRelayRecords,
+  relayTargetFor,
   sendRelayCommand,
   toNodeReadable,
 } from "./media.js";
@@ -126,6 +130,8 @@ export function isCameraCommand(value: unknown): value is CameraCommand {
       return typeof value.disabled === "boolean";
     case "led":
       return typeof value.enabled === "boolean";
+    case "playback_speed":
+      return value.speed === 1 || value.speed === 2 || value.speed === 4;
     default:
       return false;
   }
@@ -464,7 +470,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       const grant = grantId
         ? session.getGrantById(grantId, deviceId)
         : session.getValidGrant(deviceId);
-      if (!grant) {
+      if (!grant || grant.mode === "playback") {
         return reply.code(403).send({
           ok: false,
           reason: "grant_expired",
@@ -536,6 +542,421 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       }
     },
   );
+
+  /* -------------------------------------------------------------- playback */
+
+  function parsePositiveInt(value: unknown): number | null {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+    if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+      const parsed = Number(value.trim());
+      if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    }
+    return null;
+  }
+
+  function resolvePlaybackGrant(
+    session: Session,
+    deviceId: string,
+    query: { grant?: unknown; startTime?: unknown } | undefined,
+    reply: FastifyReply,
+  ): (PlaybackGrant & { startTime: number }) | null {
+    const rawGrantId = query?.grant;
+    const grantId =
+      typeof rawGrantId === "string" && rawGrantId.length > 0 ? rawGrantId : undefined;
+    if (!grantId) {
+      void reply.code(403).send({
+        ok: false,
+        reason: "grant_invalid",
+        message: "缺少回放授权，请重新获取回放地址",
+      });
+      return null;
+    }
+    const grant = session.getGrantById(grantId, deviceId);
+    if (!grant || grant.mode !== "playback" || typeof grant.startTime !== "number") {
+      void reply.code(403).send({
+        ok: false,
+        reason: "grant_expired",
+        message: "回放授权无效或已过期，请重新选择时间点",
+      });
+      return null;
+    }
+    if (query?.startTime !== undefined) {
+      const requestedStart = parsePositiveInt(query.startTime);
+      if (requestedStart === null || requestedStart !== grant.startTime) {
+        void reply.code(403).send({
+          ok: false,
+          reason: "grant_invalid",
+          message: "回放时间与授权不匹配",
+        });
+        return null;
+      }
+    }
+    return grant as PlaybackGrant & { startTime: number };
+  }
+
+  app.get<{ Params: { id: string } }>(
+    "/api/devices/:id/playback/records",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
+
+      if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
+      const device = deviceOrForbidden(session, request.params.id, reply);
+      if (!device) return reply;
+
+      if (device.protocol === "tutk") {
+        return reply.code(200).send({ ok: true, mode: "tutk", reason: "protocol_unsupported" });
+      }
+      if (!device.online) {
+        return reply.code(409).send({ ok: false, reason: "offline", message: "设备当前离线" });
+      }
+      if (device.p2pDeviceName.length === 0 || device.productId.length === 0) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "设备缺少 P2P 参数",
+        });
+      }
+      if (device.protocol !== "tencent") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "暂不支持该设备的回放协议",
+        });
+      }
+
+      let xp2pInfo = session.getValidGrant(device.deviceId)?.xp2pInfo;
+      if (!xp2pInfo) {
+        try {
+          xp2pInfo = await upstream.getP2pInfo(session, device);
+        } catch (error) {
+          if (error instanceof SessionExpiredError) {
+            return handleSessionExpired(error, session, request, reply, sessions);
+          }
+          const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+          return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+        }
+      }
+      if (session.isDestroyed) {
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+      if (!xp2pInfo) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "未获取到 XP2P 票据",
+        });
+      }
+
+      try {
+        const records = await fetchRelayRecords(
+          fetchFn,
+          relayOrigin,
+          relayTargetFor(device, xp2pInfo),
+        );
+        return reply.code(200).send({ ok: true, mode: "tencent", ...records });
+      } catch (error) {
+        if (error instanceof RelayError) {
+          const status = error.status === 504 ? 504 : 502;
+          return reply.code(status).send({
+            ok: false,
+            reason: status === 504 ? "records_timeout" : "relay_unavailable",
+            message: error.message,
+          });
+        }
+        return reply.code(502).send({
+          ok: false,
+          reason: "relay_unavailable",
+          message: "获取 SD 卡录像索引失败",
+        });
+      }
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { startTime?: unknown } }>(
+    "/api/devices/:id/playback/stream",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
+
+      if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
+      const device = deviceOrForbidden(session, request.params.id, reply);
+      if (!device) return reply;
+
+      if (device.protocol === "tutk") {
+        return reply.code(200).send({ ok: true, mode: "tutk", reason: "protocol_unsupported" });
+      }
+      if (!device.online) {
+        return reply.code(409).send({ ok: false, reason: "offline", message: "设备当前离线" });
+      }
+      if (device.p2pDeviceName.length === 0 || device.productId.length === 0) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "设备缺少 P2P 参数",
+        });
+      }
+      if (device.protocol !== "tencent") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "暂不支持该设备的回放协议",
+        });
+      }
+
+      const startTime = parsePositiveInt(request.query?.startTime);
+      if (startTime === null) {
+        return reply.code(400).send({
+          ok: false,
+          reason: "invalid_start_time",
+          message: "无效的回放起始时间",
+        });
+      }
+
+      let xp2pInfo: string | undefined;
+      try {
+        xp2pInfo = await upstream.getP2pInfo(session, device);
+      } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          return handleSessionExpired(error, session, request, reply, sessions);
+        }
+        const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+        return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+      }
+      if (session.isDestroyed) {
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+      if (!xp2pInfo) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "未获取到 XP2P 票据",
+        });
+      }
+
+      const grant: PlaybackGrant = {
+        deviceId: device.deviceId,
+        xp2pInfo,
+        productId: device.productId,
+        p2pDeviceName: device.p2pDeviceName,
+        quality: DEFAULT_LIVE_QUALITY,
+        mode: "playback",
+        startTime,
+        expiresAt: nowFn() + PLAYBACK_GRANT_TTL_MS,
+      };
+      const grantId = session.setGrant(grant);
+      const encodedId = encodeURIComponent(device.deviceId);
+      const encodedGrant = encodeURIComponent(grantId);
+      return reply.code(200).send({
+        ok: true,
+        mode: "tencent",
+        startTime,
+        streamUrl: `/playback/${encodedId}.flv?grant=${encodedGrant}`,
+        downloadUrl: `/playback/${encodedId}/download?grant=${encodedGrant}`,
+        expiresIn: PLAYBACK_GRANT_TTL_MS / 1_000,
+      });
+    },
+  );
+
+  app.get<{
+    Params: { deviceId: string };
+    Querystring: { grant?: unknown; startTime?: unknown };
+  }>("/playback/:deviceId.flv", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const deviceId = request.params.deviceId;
+    if (!deviceOrForbidden(session, deviceId, reply)) return reply;
+
+    const grant = resolvePlaybackGrant(session, deviceId, request.query, reply);
+    if (!grant) return reply;
+
+    const controller = new AbortController();
+    if (session.isDestroyed) {
+      controller.abort();
+      if (request.cookies?.[SID_COOKIE] === session.sid) {
+        reply.clearCookie(SID_COOKIE, { path: "/" });
+      }
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
+
+    const unregister = session.registerStream(controller);
+    if (controller.signal.aborted) {
+      unregister();
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
+
+    let cleaned = false;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      unregister();
+    };
+    reply.raw.once("close", () => {
+      controller.abort();
+      cleanup();
+    });
+
+    try {
+      const upstreamResponse = await fetchRelayPlayback(
+        fetchFn,
+        relayOrigin,
+        grant,
+        grant.startTime,
+        controller.signal,
+      );
+      const stream = toNodeReadable(upstreamResponse);
+      const contentType = upstreamResponse.headers.get("content-type") ?? "video/x-flv";
+      reply.header("Content-Type", contentType);
+      reply.header("Cache-Control", "no-cache, no-store, must-revalidate");
+      reply.header("Pragma", "no-cache");
+
+      stream.once("close", cleanup);
+      stream.once("error", cleanup);
+      return reply.send(stream);
+    } catch (error) {
+      cleanup();
+      if (controller.signal.aborted) {
+        return reply.code(499).send({ ok: false, reason: "client_closed" });
+      }
+      const message = error instanceof RelayError ? error.message : "本地视频中继不可用";
+      return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
+    }
+  });
+
+  app.get<{
+    Params: { deviceId: string };
+    Querystring: { grant?: unknown; startTime?: unknown; duration?: unknown };
+  }>("/playback/:deviceId/download", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const deviceId = request.params.deviceId;
+    if (!deviceOrForbidden(session, deviceId, reply)) return reply;
+
+    const grant = resolvePlaybackGrant(session, deviceId, request.query, reply);
+    if (!grant) return reply;
+
+    const rawDuration = request.query?.duration;
+    let durationSec = 60;
+    if (rawDuration !== undefined) {
+      const parsed = parsePositiveInt(rawDuration);
+      if (parsed === null || parsed < 10 || parsed > 1800) {
+        return reply.code(400).send({
+          ok: false,
+          reason: "invalid_duration",
+          message: "保存时长须在 10 到 1800 秒之间",
+        });
+      }
+      durationSec = parsed;
+    }
+
+    const controller = new AbortController();
+    if (session.isDestroyed) {
+      controller.abort();
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
+
+    const unregister = session.registerStream(controller);
+    if (controller.signal.aborted) {
+      unregister();
+      return reply.code(401).send({
+        ok: false,
+        reason: "session_expired",
+        message: "登录已过期，请重新登录",
+      });
+    }
+
+    let cleaned = false;
+    let intentionalStop = false;
+    const wallClockTimer = setTimeout(
+      () => {
+        intentionalStop = true;
+        controller.abort();
+      },
+      Math.max(60_000, durationSec * 2_000 + 30_000),
+    );
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      clearTimeout(wallClockTimer);
+      unregister();
+    };
+    reply.raw.once("close", () => {
+      controller.abort();
+      cleanup();
+    });
+
+    try {
+      const upstreamResponse = await fetchRelayPlayback(
+        fetchFn,
+        relayOrigin,
+        grant,
+        grant.startTime,
+        controller.signal,
+      );
+      const source = toNodeReadable(upstreamResponse);
+      const limiter = createFlvDurationLimiter({
+        durationSec,
+        onLimitReached: () => {
+          intentionalStop = true;
+          controller.abort();
+          source.unpipe(limiter);
+          source.destroy();
+        },
+      });
+      // Swallow expected abort errors from upstream once the limiter intentionally finished.
+      source.on("error", err => {
+        if (intentionalStop) return;
+        limiter.destroy(err);
+      });
+      source.pipe(limiter);
+
+      const safeFilename = `hmbb-playback-${grant.startTime}-${durationSec}s.flv`;
+      reply.header("Content-Type", "video/x-flv");
+      reply.header("Content-Disposition", `attachment; filename="${safeFilename}"`);
+      reply.header("Cache-Control", "no-store");
+
+      limiter.once("close", cleanup);
+      limiter.once("error", cleanup);
+      return reply.send(limiter);
+    } catch (error) {
+      cleanup();
+      if (controller.signal.aborted && !intentionalStop) {
+        return reply.code(499).send({ ok: false, reason: "client_closed" });
+      }
+      const message = error instanceof RelayError ? error.message : "本地视频中继不可用";
+      return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
+    }
+  });
 
   /* --------------------------------------------------------------- command */
 

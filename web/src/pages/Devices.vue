@@ -226,15 +226,27 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
             <span>TUTK 旧版协议 · 暂不支持网页直播</span>
           </p>
 
-          <button
-            class="btn btn--primary btn--block"
-            type="button"
-            :disabled="deviceStatus(d) === 'offline'"
-            @click="navigate(routes.live(d.deviceId))"
-          >
-            <Icon name="play" :size="16" />
-            <span>{{ deviceStatus(d) === "offline" ? "设备离线" : "观看直播" }}</span>
-          </button>
+          <div class="device__actions">
+            <button
+              class="btn btn--primary"
+              type="button"
+              :disabled="deviceStatus(d) === 'offline'"
+              @click="navigate(routes.live(d.deviceId))"
+            >
+              <Icon name="play" :size="16" />
+              <span>{{ deviceStatus(d) === "offline" ? "设备离线" : "观看直播" }}</span>
+            </button>
+            <button
+              v-if="d.protocol === 'tencent'"
+              class="btn btn--ghost"
+              type="button"
+              :disabled="deviceStatus(d) === 'offline'"
+              @click="navigate(routes.playback(d.deviceId))"
+            >
+              <Icon name="history" :size="16" />
+              <span>录像回放</span>
+            </button>
+          </div>
         </article>
       </div>
     </main>
@@ -244,6 +256,12 @@ function protocolBadge(protocol: keyof typeof PROTOCOL_LABEL): string {
 <style scoped>
 .devices {
   min-height: 100dvh;
+}
+
+.device__actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
 }
 
 .devices__main {
