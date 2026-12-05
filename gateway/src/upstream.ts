@@ -13,6 +13,7 @@ import type {
   CaptchaValidatePayload,
   DeviceItem,
   LoginResult,
+  OnlineStatus,
   Protocol,
   SendSmsResult,
   UpstreamCredentials,
@@ -87,25 +88,61 @@ function pickString(obj: JsonObject | null, ...keys: string[]): string {
   return "";
 }
 
-function toBoolean(value: unknown): boolean {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value === 1;
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return normalized === "1" || normalized === "true" || normalized === "online" || normalized === "on";
-  }
-  return false;
-}
-
 function isSuccessFlag(value: unknown): boolean {
   return value === 1 || value === "1" || value === true;
 }
 
 /** True when the device payload already carried an explicit online flag. */
-function hasOnlineValue(raw: JsonObject): boolean {
-  return ["online", "isOnline", "is_online", "onlineStatus", "online_status"].some(
-    key => raw[key] !== undefined && raw[key] !== null,
-  );
+function explicitOnlineValue(raw: JsonObject): unknown {
+  for (const key of ["online", "Online", "isOnline", "is_online", "onlineStatus", "online_status"]) {
+    const value = raw[key];
+    if (value !== undefined && value !== null) return value;
+  }
+  return undefined;
+}
+
+/** Maps any upstream online representation to the browser tri-state. */
+function toOnlineStatus(value: unknown): OnlineStatus {
+  if (typeof value === "boolean") return value ? "online" : "offline";
+  if (typeof value === "number") {
+    if (value === 1) return "online";
+    if (value === 0) return "offline";
+    return "unknown";
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["1", "true", "online", "on"].includes(normalized)) return "online";
+    if (["0", "false", "offline", "off"].includes(normalized)) return "offline";
+    return "unknown";
+  }
+  return "unknown";
+}
+
+function isExplicitlyDisabled(value: unknown): boolean {
+  if (value === false || value === 0) return true;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return normalized === "0" || normalized === "false";
+  }
+  return false;
+}
+
+/** `DataBean.shareStatus` is 1 for a camera shared with this account. */
+function isSharedDevice(raw: JsonObject): boolean {
+  const value = raw.shareStatus ?? raw.share_status;
+  return value === 1 || value === "1" || value === true || value === "true";
+}
+
+/**
+ * Mirrors the APK's control gate: owning accounts keep control unconditionally, while a shared
+ * camera is controllable unless `permissionControl` is explicitly `"0"`/`0`/`false`.
+ * `DataBean.deviceSecrect` is never read here, so it cannot leak through the whitelist.
+ */
+function canControlDevice(raw: JsonObject): boolean {
+  if (!isSharedDevice(raw)) return true;
+  const permission = raw.permissionControl ?? raw.permission_control;
+  if (permission === undefined || permission === null || permission === "") return true;
+  return !isExplicitlyDisabled(permission);
 }
 
 /** True when either success/code field carries the Simshine SMS-verification error. */
@@ -116,6 +153,23 @@ function isSmsVerificationRequired(body: JsonObject): boolean {
     String(asObject(body.data)?.code ?? "") === "500616"
   );
 }
+
+/** True when any success/code field carries `code` (numeric or string). */
+function hasBusinessCode(body: JsonObject, code: string): boolean {
+  return (
+    String(body.is_success ?? "") === code ||
+    String(body.code ?? "") === code ||
+    String(asObject(body.data)?.code ?? "") === code
+  );
+}
+
+/** APK login business errors (`is_success`/`code`) and their user-facing messages. */
+const LOGIN_ERROR_MESSAGES: ReadonlyArray<readonly [string, string]> = [
+  ["500612", "该手机号尚未注册"],
+  ["500613", "手机号或密码错误"],
+  ["500614", "账号已被限制登录"],
+  ["500615", "账号尚未激活"],
+];
 
 /**
  * True when either success/code field carries `500713` (session expired). Handles numeric and
@@ -159,18 +213,22 @@ export function toDeviceItem(raw: JsonObject): DeviceItem | null {
   const deviceName =
     pickString(raw, "deviceName", "device_name", "name") || p2pDeviceName || deviceId;
   const deviceType = pickString(raw, "deviceType", "device_type", "type");
-  const online = toBoolean(
-    raw.online ?? raw.isOnline ?? raw.is_online ?? raw.onlineStatus ?? raw.online_status,
-  );
+  const protocol = protocolOf(raw, p2pDeviceName, productId);
+  const rawOnline = explicitOnlineValue(raw);
+  // Tencent devices without an explicit flag are resolved by the status fan-out below; TUTK and
+  // unknown protocols have no status endpoint, so they stay `unknown` with `online: false`.
+  const onlineStatus = rawOnline === undefined ? "unknown" : toOnlineStatus(rawOnline);
 
   return {
     deviceId,
     deviceName,
     p2pDeviceName,
-    online,
+    online: onlineStatus === "online",
+    onlineStatus,
     deviceType,
     productId,
-    protocol: protocolOf(raw, p2pDeviceName, productId),
+    protocol,
+    canControl: canControlDevice(raw),
   };
 }
 
@@ -359,6 +417,18 @@ export class UpstreamClient {
           message: pickString(body, "msg", "message") || "需要短信验证",
         };
       }
+      for (const [code, message] of LOGIN_ERROR_MESSAGES) {
+        if (hasBusinessCode(body, code)) {
+          return { ok: false, reason: "invalid_credentials", message };
+        }
+      }
+      if (hasBusinessCode(body, "509698")) {
+        return {
+          ok: false,
+          reason: "invalid_credentials",
+          message: pickString(body, "msg", "message") || "登录失败",
+        };
+      }
       return {
         ok: false,
         reason: "invalid_credentials",
@@ -372,10 +442,19 @@ export class UpstreamClient {
       token,
       userId: pickString(data, "userId", "user_id", "uid"),
       phone: cleanPhone,
-      displayName:
-        pickString(data, "nickname", "nickName", "phone") || cleanPhone,
+      // `userName` is the real login display name (`LoginDataBean.userName`); nickname/phone are
+      // only older fallbacks.
+      displayName: pickString(data, "userName", "nickname", "nickName", "phone") || cleanPhone,
       uniqueDevice: this.uniqueDevice,
     };
+    // Never create a session that cannot authenticate upstream.
+    if (credentials.token.length === 0 || credentials.userId.length === 0) {
+      return {
+        ok: false,
+        reason: "invalid_credentials",
+        message: pickString(body, "msg", "message") || "登录响应缺少凭证",
+      };
+    }
     return { ok: true, credentials };
   }
 
@@ -445,14 +524,16 @@ export class UpstreamClient {
     // Some responses omit `online`; ask the Tencent status endpoint for those devices only.
     await Promise.all(
       entries.map(async ({ device, raw }) => {
-        if (device.protocol !== "tencent" || hasOnlineValue(raw)) return;
+        if (device.protocol !== "tencent" || explicitOnlineValue(raw) !== undefined) return;
         try {
-          device.online = await this.getTencentDeviceStatus(session, device);
+          device.onlineStatus = await this.getTencentDeviceOnlineStatus(session, device);
+          device.online = device.onlineStatus === "online";
         } catch (error) {
           // A 500713 during the status fan-out invalidates the whole session; never downgrade
           // it to `online = false` (which would silently hide the expiry).
           if (error instanceof SessionExpiredError) throw error;
           device.online = false;
+          device.onlineStatus = "unknown";
         }
       }),
     );
@@ -472,29 +553,51 @@ export class UpstreamClient {
       2,
       session,
     );
-    if (response.status !== 200) return undefined;
+    if (!isSuccessFlag(body.is_success)) {
+      // Preserve the upstream business message instead of turning every failure into a generic
+      // "missing ticket" 422.
+      const fallback =
+        response.status === 200
+          ? "获取 XP2P 票据失败"
+          : `获取 XP2P 票据失败（HTTP ${response.status}）`;
+      throw new UpstreamError(pickString(body, "msg", "message") || fallback);
+    }
+    if (response.status !== 200) {
+      throw new UpstreamError(`获取 XP2P 票据失败（HTTP ${response.status}）`);
+    }
     return readXp2pInfo(body);
   }
 
-  /** `bind/bind/getTencentDeviceStatus` (mode 2). */
-  async getTencentDeviceStatus(session: Session, device: DeviceItem): Promise<boolean> {
+  /**
+   * `bind/bind/getTencentDeviceStatus` (mode 2) -> tri-state online status.
+   *
+   * `unknown` covers a failed/unsuccessful status request and a successful response without an
+   * explicit `Online` value; only that state lets {@link DeviceItem.onlineStatus} stay honest.
+   */
+  async getTencentDeviceOnlineStatus(session: Session, device: DeviceItem): Promise<OnlineStatus> {
     const { response, body } = await this.call(
       DEVICE_STATUS_PATH,
       { deviceName: device.p2pDeviceName, productId: device.productId },
       2,
       session,
     );
-    if (response.status !== 200) return false;
+    if (response.status !== 200 || !isSuccessFlag(body.is_success)) return "unknown";
     const data = body.data;
     // Real backend returns `TencentDeviceData` as a JSON string inside `body.data`, with PascalCase
     // `Online: 1 | 0` (`n.java:97-111`, `TencentDeviceData.java:13`).
     const obj = parseWrappedTencentJson(data);
     if (obj) {
-      return toBoolean(obj.Online ?? obj.online ?? obj.isOnline ?? obj.status);
+      const value = obj.Online ?? obj.online ?? obj.isOnline ?? obj.status;
+      return value === undefined || value === null ? "unknown" : toOnlineStatus(value);
     }
     if (typeof data === "boolean" || typeof data === "number" || typeof data === "string") {
-      return toBoolean(data);
+      return toOnlineStatus(data);
     }
-    return false;
+    return "unknown";
+  }
+
+  /** Boolean compatibility adapter over {@link getTencentDeviceOnlineStatus}. */
+  async getTencentDeviceStatus(session: Session, device: DeviceItem): Promise<boolean> {
+    return (await this.getTencentDeviceOnlineStatus(session, device)) === "online";
   }
 }

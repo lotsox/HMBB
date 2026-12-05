@@ -104,6 +104,84 @@ export function postBody(params: string, mode: PackMode, tsOverride?: number): s
 }
 
 /**
+ * Byte permutations applied to every 4-byte block of `base64(message)`
+ * (`Op_Func` @ 0x1302a8, six entries `op_a`..`op_f` @ 0x6ed48..0x6ee34).
+ *
+ * Each native routine copies four input bytes into a destination buffer in the listed order and
+ * writes a NUL at index 4. Only the four permuted bytes are consumed by the caller.
+ */
+const COMMAND_PERMUTATIONS: readonly (readonly [number, number, number, number])[] = [
+  [1, 0, 2, 3], // op_a
+  [2, 1, 0, 3], // op_b
+  [3, 1, 2, 0], // op_c
+  [0, 2, 1, 3], // op_d
+  [0, 3, 2, 1], // op_e
+  [0, 1, 3, 2], // op_f
+];
+
+/**
+ * Exact equivalent of `Java_com_simshine_baselib_filter_EncryptUtils_encrypt` @ 0x6e714
+ * (`ImageDecrypt.c:211-246`, reachable from Kotlin as `EncryptUtils.a(message, deviceId, true)`).
+ *
+ * The native code:
+ *   1. `b64 = base64_encode(message, strlen(message))` (OpenSSL BIO_f_base64, NO_NL -> standard
+ *      padded Base64);
+ *   2. writes `deviceId[2]` as the first output byte;
+ *   3. walks `b64` four bytes at a time. For block `j` with `c = deviceId[j % strlen(deviceId)]`:
+ *        `idx1 = c % 6`                       (http_utils.c:227)
+ *        `idx2 = floor(c / 10) % 6`           (`(c * 0xcd) >> 11`, then mod 6; http_utils.c:228)
+ *        if `idx1 == idx2`: `idx1 = (idx1 + 1) % 6`  (csinc/csel @ 0x6e8a0-0x6e8c0)
+ *        `block = OP[idx2](OP[idx1](block))`  (http_utils.c:235-236)
+ *      and appends the four permuted bytes;
+ *   4. NUL-terminates and returns `NewStringUTF`.
+ *
+ * Because the trailing NUL of each temporary four-byte string is overwritten by the next block,
+ * the final result is exactly `deviceId[2] + permuted_base64`. Commands are ASCII, so the native
+ * modified-UTF-8 `GetStringUTFChars` and Node's UTF-8 encoding agree.
+ *
+ * `message` is the plaintext command (`UYTKZ,UP,<phone>`, `FORCE_RGB,1`, ...); `deviceId` is the
+ * camera's `deviceId` (the APK's `IOTCamera.N0()`).
+ */
+export function encryptDeviceCommand(message: string, deviceId: string): string {
+  const deviceBytes = Buffer.from(deviceId, "utf8");
+  const encoded = Buffer.from(Buffer.from(message, "utf8").toString("base64"), "latin1");
+  const groupCount = Math.ceil(encoded.length / 4);
+
+  // `malloc(strlen(base64) | 1)`: one leading device byte + four bytes per block + trailing NUL.
+  const output = Buffer.alloc(1 + groupCount * 4 + 1);
+  output[0] = deviceBytes[2] ?? 0;
+
+  for (let group = 0; group < groupCount; group += 1) {
+    // Native `strlen(deviceId) == 0` would divide by zero; an empty id cannot occur in practice.
+    const keyByte = deviceBytes.length > 0 ? (deviceBytes[group % deviceBytes.length] as number) : 0;
+    let firstIndex = keyByte % 6;
+    const secondIndex = Math.floor((keyByte * 0xcd) / 0x800) % 6;
+    if (firstIndex === secondIndex) firstIndex = (firstIndex + 1) % 6;
+
+    const block = encoded.subarray(group * 4, group * 4 + 4);
+    const first = permuteCommandBlock(block, COMMAND_PERMUTATIONS[firstIndex] as readonly number[]);
+    const second = permuteCommandBlock(first, COMMAND_PERMUTATIONS[secondIndex] as readonly number[]);
+    output.set(second, 1 + group * 4);
+  }
+
+  output[output.length - 1] = 0;
+  // latin1 keeps one JS char per native byte; Base64/device ids are ASCII in practice.
+  // Drop the NUL terminator: `NewStringUTF` stops there.
+  return output.subarray(0, output.length - 1).toString("latin1");
+}
+
+function permuteCommandBlock(
+  block: Buffer,
+  permutation: readonly number[],
+): Buffer {
+  const out = Buffer.allocUnsafe(4);
+  for (let index = 0; index < 4; index += 1) {
+    out[index] = block[permutation[index] as number] ?? 0;
+  }
+  return out;
+}
+
+/**
  * Inverse of {@link postBody} for unit-test verification & debugging:
  * Base64 decode twice -> AES-128-CBC-PKCS7 decrypt -> plaintext string.
  *

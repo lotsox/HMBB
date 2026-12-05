@@ -11,14 +11,16 @@
  * `Stream.java` slash-strips to `super2k` right before `getStream(...)` (hence the slash-free
  * {@link QualityLevel} values).
  *
- * NOTE on the real send path (`Cmd.sendCmdSync`): before `getCmd(...)` the app passes `sendMsg`
- * through `EncryptUtils.encrypt(sendMsg, deviceId)` (native, `libImageDecrypt.so`), so the
- * `cmd=` value on the wire is `encrypt(sendMsg) + "," + phone`. This module builds the
- * *plaintext* form only; the device-keyed `encrypt` layer is a separate concern.
+ * Real send path (`Cmd.java:240`, `StreamUtils.getCmd`): before `getCmd(...)` the app passes
+ * `sendMsg` through `EncryptUtils.encrypt(sendMsg, deviceId)` (native, `libImageDecrypt.so`), so
+ * the `cmd=` value on the wire is `encrypt(sendMsg, deviceId) + "," + phone`. This module wraps
+ * that device-keyed layer; {@link buildCommandMessage} still exposes the plaintext `sendMsg`.
  */
+import { encryptDeviceCommand } from "./crypto.js";
 
 export type PtzDirection = "UP" | "DOWN" | "LEFT" | "RIGHT";
-export type QualityLevel = "super2k" | "super4k" | "high" | "standard";
+/** `super3k` is the baby3 live quality (`TencentIOT.SUPER_3K`, slash-stripped). */
+export type QualityLevel = "super2k" | "super3k" | "super4k" | "high" | "standard";
 
 export type CameraCommand =
   /** `UYTKZ,${direction},${phone}` -- h.java appends `,phone` for Tencent-type devices (30/33/37). */
@@ -88,20 +90,30 @@ export function buildCommandMessage(cmd: CameraCommand, phone: string): string {
 }
 
 /**
- * Matches `StreamUtils.getCmd(channel, sendMsg, phone)` literally:
- * `action=user_define&channel=${channel}&cmd=${sendMsg},${phone}`
- * (`channel` defaults to {@link DEFAULT_CHANNEL} = 0; the Kotlin original returns the UTF-8 bytes
- * of this string -- encode with `Buffer.from(payload, "utf8")` before sending.)
+ * Matches the real send path literally (`Cmd.java:240` ->
+ * `StreamUtils.getCmd(channel, EncryptUtils.a(sendMsg, deviceId, true), phone)`):
+ *
+ * `action=user_define&channel=${channel}&cmd=${encrypt(sendMsg, deviceId)},${phone}`
+ *
+ * `sendMsg` is {@link buildCommandMessage}(cmd, phone); `encrypt` is the native device-keyed
+ * `EncryptUtils.encrypt` reproduced by {@link encryptDeviceCommand}. `channel` defaults to
+ * {@link DEFAULT_CHANNEL} = 0; the Kotlin original returns the UTF-8 bytes of this string --
+ * encode with `Buffer.from(payload, "utf8")` before sending.
  *
  * `,${phone}` is ALWAYS appended, exactly like `StreamUtils.getCmd` does. Consequently a `ptz`
- * command -- whose sendMsg already ends with `,${phone}` (see h.java) -- deliberately produces
- * `cmd=UYTKZ,UP,13800000000,13800000000`, mirroring the app 1:1 (there the phone
- * appears once inside the encrypted body and once as the plaintext suffix). No de-duplication is
+ * command -- whose sendMsg already ends with `,${phone}` (see h.java) -- deliberately leaves the
+ * phone once inside the encrypted body and once as the plaintext suffix. No de-duplication is
  * performed on purpose; the behaviour is pinned by tests.
  */
-export function buildXp2pCmdPayload(cmd: CameraCommand, phone: string, channel: number = DEFAULT_CHANNEL): string {
+export function buildXp2pCmdPayload(
+  cmd: CameraCommand,
+  phone: string,
+  deviceId: string,
+  channel: number = DEFAULT_CHANNEL,
+): string {
   const sendMsg = buildCommandMessage(cmd, phone);
-  return `action=user_define&channel=${channel}&cmd=${sendMsg},${phone}`;
+  const encrypted = encryptDeviceCommand(sendMsg, deviceId);
+  return `action=user_define&channel=${channel}&cmd=${encrypted},${phone}`;
 }
 
 /**

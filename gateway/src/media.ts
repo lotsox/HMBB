@@ -91,7 +91,10 @@ export interface RelayCommandRequest {
   productId: string;
   p2pDeviceName: string;
   xp2pInfo: string;
+  /** Device-keyed encrypted `action=user_define&...` payload. */
   cmdPayload: string;
+  /** Plaintext command that produced `cmdPayload` (APK `sendMsg`), for relay-side diagnostics. */
+  rawCommand: string;
 }
 
 /** `POST /command` on the loopback relay. Returns `true` for any 2xx answer. */
@@ -109,6 +112,7 @@ export async function sendRelayCommand(
       deviceName: request.p2pDeviceName,
       xp2pInfo: request.xp2pInfo,
       cmdPayload: request.cmdPayload,
+      rawCommand: request.rawCommand,
     }),
     signal,
   });

@@ -17,6 +17,7 @@ import type { AddressInfo, Socket } from "node:net";
 import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { buildXp2pCmdPayload } from "../src/commands.js";
 import { decryptPostBodyForTest } from "../src/crypto.js";
 import { buildApp } from "../src/server.js";
 
@@ -960,12 +961,24 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
       deviceName: "宝宝房",
       p2pDeviceName: P2P_NAME_BABY4,
       online: true,
+      onlineStatus: "online",
       deviceType: "30",
       productId: PRODUCT_BABY4,
       protocol: "tencent",
+      canControl: true,
     });
     expect(Object.keys(baby4 ?? {}).sort()).toEqual(
-      ["deviceId", "deviceName", "online", "p2pDeviceName", "productId", "protocol", "deviceType"].sort(),
+      [
+        "canControl",
+        "deviceId",
+        "deviceName",
+        "online",
+        "onlineStatus",
+        "p2pDeviceName",
+        "productId",
+        "protocol",
+        "deviceType",
+      ].sort(),
     );
     expect(devicesText).not.toContain(DEVICE_SECRET);
     expect(devicesText).not.toContain("deviceSecrect");
@@ -993,12 +1006,12 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
       streamUrl: string;
       expiresIn: number;
     };
-    expect(liveBody).toEqual({
-      ok: true,
-      mode: "tencent",
-      streamUrl: `/live/${DEVICE_BABY4}.flv?quality=high`,
-      expiresIn: 60,
-    });
+    expect(liveBody.ok).toBe(true);
+    expect(liveBody.mode).toBe("tencent");
+    expect(liveBody.expiresIn).toBe(60);
+    expect(liveBody.streamUrl).toMatch(
+      new RegExp(`^/live/${DEVICE_BABY4}\\.flv\\?grant=[0-9a-f]{32}&quality=high$`),
+    );
     expect(liveText).not.toContain(XP2P_TICKET);
     expect(liveText).not.toContain("xp2pInfo");
 
@@ -1054,19 +1067,23 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
     // PTZ / night vision / sleep tracking all travel through the real relay HTTP server.
     const commands: ReadonlyArray<{
       payload: JsonObject;
+      rawCommand: string;
       expected: string;
     }> = [
       {
         payload: { type: "ptz", direction: "UP" },
-        expected: `action=user_define&channel=0&cmd=UYTKZ,UP,${PHONE},${PHONE}`,
+        rawCommand: `UYTKZ,UP,${PHONE}`,
+        expected: buildXp2pCmdPayload({ type: "ptz", direction: "UP" }, PHONE, DEVICE_BABY4),
       },
       {
         payload: { type: "night_vision", forceIr: true },
-        expected: `action=user_define&channel=0&cmd=FORCE_RGB,1,${PHONE}`,
+        rawCommand: "FORCE_RGB,1",
+        expected: buildXp2pCmdPayload({ type: "night_vision", forceIr: true }, PHONE, DEVICE_BABY4),
       },
       {
         payload: { type: "sleep_tracking", enabled: true },
-        expected: `action=user_define&channel=0&cmd=SLEEP_TRACKING,1,${PHONE}`,
+        rawCommand: "SLEEP_TRACKING,1",
+        expected: buildXp2pCmdPayload({ type: "sleep_tracking", enabled: true }, PHONE, DEVICE_BABY4),
       },
     ];
 
@@ -1077,7 +1094,12 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
         jsonRequest(command.payload),
       );
       expect(response.status).toBe(200);
-      expect(await readJson(response)).toEqual({ ok: true, relayed: true });
+      expect(await readJson(response)).toEqual({
+        ok: true,
+        relayed: true,
+        confirmed: false,
+        message: "指令已转发至本地中继（待设备确认）",
+      });
     }
 
     expect(h.relay.commandCalls).toHaveLength(3);
@@ -1089,7 +1111,9 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
         deviceName: P2P_NAME_BABY4,
         xp2pInfo: XP2P_TICKET,
         cmdPayload: command.expected,
+        rawCommand: command.rawCommand,
       });
+      expect(relayed?.json.cmdPayload).not.toContain(command.rawCommand);
     }
 
     expect(h.upstream.violations).toEqual([]);
@@ -1097,7 +1121,53 @@ describe("full browser-to-gateway-to-upstream-to-relay journey", () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 3. Exact 60,000 ms grant boundary                                   */
+/* 3. Cold session: lazy device loading                               */
+/* ------------------------------------------------------------------ */
+
+describe("cold session lazy device loading", () => {
+  it("authorizes live and command without a prior GET /api/devices", async () => {
+    const h = await startHarness();
+    await loginWithSms(h);
+    expect(h.upstream.calls.filter(call => call.path === DEVICE_LIST_PATH)).toHaveLength(0);
+
+    const live = await apiFetch(h, `/api/devices/${DEVICE_BABY4}/live?quality=super3k`);
+    expect(live.status).toBe(200);
+    const liveBody = (await readJson(live)) as { streamUrl: string };
+    expect(liveBody.streamUrl).toMatch(
+      new RegExp(`^/live/${DEVICE_BABY4}\\.flv\\?grant=[0-9a-f]{32}&quality=super3k$`),
+    );
+    expect(h.upstream.calls.filter(call => call.path === DEVICE_LIST_PATH)).toHaveLength(1);
+    expect(h.upstream.state.currentToken).toBe(ROTATED_TOKEN);
+
+    const command = await apiFetch(
+      h,
+      `/api/devices/${DEVICE_BABY4}/command`,
+      jsonRequest({ type: "led", enabled: true }),
+    );
+    expect(command.status).toBe(200);
+    expect(await readJson(command)).toEqual({
+      ok: true,
+      relayed: true,
+      confirmed: false,
+      message: "指令已转发至本地中继（待设备确认）",
+    });
+    // The cached whitelist is reused, not re-fetched.
+    expect(h.upstream.calls.filter(call => call.path === DEVICE_LIST_PATH)).toHaveLength(1);
+
+    expect(h.relay.commandCalls).toHaveLength(1);
+    expect(h.relay.commandCalls[0]?.json).toEqual({
+      productId: PRODUCT_BABY4,
+      deviceName: P2P_NAME_BABY4,
+      xp2pInfo: XP2P_TICKET,
+      cmdPayload: buildXp2pCmdPayload({ type: "led", enabled: true }, PHONE, DEVICE_BABY4),
+      rawCommand: "SET_LED,1",
+    });
+    expect(h.upstream.violations).toEqual([]);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* 4. Exact 60,000 ms grant boundary                                   */
 /* ------------------------------------------------------------------ */
 
 describe("playback grant boundary", () => {
