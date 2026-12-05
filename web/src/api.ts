@@ -1,5 +1,6 @@
 import type {
   CameraCommand,
+  CaptchaValidatePayload,
   CommandOkResponse,
   CryLevel,
   DeviceItem,
@@ -97,10 +98,21 @@ async function request<T>(path: string, init: { method?: string; body?: string }
 /* ------------------------------------------------------------------ */
 
 const httpApi = {
-  async login(phone: string, pwd: string): Promise<SessionInfo> {
+  async login(phone: string, pwd: string, code?: string): Promise<SessionInfo> {
+    const payload: Record<string, string> = { phone, pwd };
+    if (code && code.trim().length > 0) {
+      payload.code = code.trim();
+    }
     return request<SessionInfo & { ok: true }>("/auth/login", {
       method: "POST",
-      body: JSON.stringify({ phone, pwd }),
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async sendSmsVerify(phone: string, captcha: CaptchaValidatePayload): Promise<void> {
+    await request<{ ok: true }>("/auth/send-sms", {
+      method: "POST",
+      body: JSON.stringify({ phone, captcha }),
     });
   },
 
@@ -191,15 +203,21 @@ function findMockDevice(deviceId: string): DeviceItem {
 }
 
 export const mockApi = {
-  /** Any valid phone works. Password `sms` → simulates SMS verification; `wrong` → bad credentials. */
-  async login(phone: string, pwd: string): Promise<SessionInfo> {
+  /** Any valid phone works. Password `sms` → simulates SMS verification until code is given; `wrong` → bad credentials. */
+  async login(phone: string, pwd: string, code?: string): Promise<SessionInfo> {
     await jitter(400);
     const secret = pwd.trim().toLowerCase();
-    if (secret === "sms") throw new ApiError(403, "sms_verification_required", "需要短信验证");
+    if (secret === "sms" && !(code && code.trim().length >= 4)) {
+      throw new ApiError(403, "sms_verification_required", "需要短信验证");
+    }
     if (secret === "wrong") throw new ApiError(401, "invalid_credentials", "手机号或密码错误");
     if (!/^1\d{10}$/.test(phone)) throw new ApiError(400, "invalid_phone", "请输入正确的手机号");
     mockSession = { displayName: `用户 ${phone.slice(-4)}` };
     return { ...mockSession };
+  },
+
+  async sendSmsVerify(_phone: string, _captcha: CaptchaValidatePayload): Promise<void> {
+    await jitter(300);
   },
 
   async logout(): Promise<void> {
@@ -279,8 +297,11 @@ export const mockApi = {
 /* Public API                                                           */
 /* ------------------------------------------------------------------ */
 
-export const login = (phone: string, pwd: string): Promise<SessionInfo> =>
-  IS_MOCK ? mockApi.login(phone, pwd) : httpApi.login(phone, pwd);
+export const login = (phone: string, pwd: string, code?: string): Promise<SessionInfo> =>
+  IS_MOCK ? mockApi.login(phone, pwd, code) : httpApi.login(phone, pwd, code);
+
+export const sendSmsVerify = (phone: string, captcha: CaptchaValidatePayload): Promise<void> =>
+  IS_MOCK ? mockApi.sendSmsVerify(phone, captcha) : httpApi.sendSmsVerify(phone, captcha);
 
 export const logout = (): Promise<void> => (IS_MOCK ? mockApi.logout() : httpApi.logout());
 

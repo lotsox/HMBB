@@ -145,6 +145,9 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
             : {};
           return jsonResponse(world.login.body, world.login.status, headers);
         }
+        case "/user/sms/sendVerify": {
+          return jsonResponse({ is_success: 1, msg: "ok" }, 200);
+        }
         case "/bind/bind/getDeviceByUserId": {
           const headers: Record<string, string> = world.devices.tokenHeader
             ? { token: world.devices.tokenHeader }
@@ -907,5 +910,53 @@ describe("POST /api/devices/:id/command", () => {
     });
     expect(response.statusCode).toBe(422);
     expect(response.json()).toMatchObject({ ok: false, reason: "missing_fields" });
+  });
+});
+
+describe("SMS verification login flow", () => {
+  it("POST /api/auth/send-sms encrypts mode-1 payload with type=5 and captcha fields", async () => {
+    const h = await setup();
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/send-sms",
+      payload: {
+        phone: "13800138000",
+        captcha: {
+          captchaId: "128cd93a6b8d582e3d066acbad4cf6e5",
+          lotNumber: "lot-123",
+          captchaOutput: "out-456",
+          passToken: "pass-789",
+          genTime: "1700000000",
+        },
+      },
+    });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ ok: true });
+
+    const call = upstreamCalls(h.world, "/user/sms/sendVerify")[0];
+    expect(call).toBeDefined();
+    const params = decodeEncrypted(call!.body);
+    expect(params.phone).toBe("13800138000");
+    expect(params.type).toBe("5");
+    expect(params.captchaId).toBe("128cd93a6b8d582e3d066acbad4cf6e5");
+    expect(params.lotNumber).toBe("lot-123");
+    expect(params.captchaOutput).toBe("out-456");
+    expect(params.passToken).toBe("pass-789");
+    expect(params.genTime).toBe("1700000000");
+    expect(params.reqType).toBe("1");
+  });
+
+  it("POST /api/auth/login forwards optional SMS code in encrypted mode-1 payload", async () => {
+    const h = await setup();
+    const response = await h.app.inject({
+      method: "POST",
+      url: "/api/auth/login",
+      payload: { phone: "13800138000", pwd: "pw", code: "654321" },
+    });
+    expect(response.statusCode).toBe(200);
+    const call = upstreamCalls(h.world, "/user/api/auth/v1/v2/login")[0];
+    const params = decodeEncrypted(call!.body);
+    expect(params.code).toBe("654321");
+    expect(params.reqType).toBe("1");
   });
 });

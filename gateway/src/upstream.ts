@@ -9,11 +9,21 @@ import { randomUUID } from "node:crypto";
 
 import { postBody, serializeParams } from "./crypto.js";
 import type { Session } from "./session.js";
-import type { DeviceItem, LoginResult, Protocol, UpstreamCredentials } from "./types.js";
+import type {
+  CaptchaValidatePayload,
+  DeviceItem,
+  LoginResult,
+  Protocol,
+  SendSmsResult,
+  UpstreamCredentials,
+} from "./types.js";
 
 export const UPSTREAM_ORIGIN = "https://hmbaby.simshine.cn";
 
 const LOGIN_PATH = "user/api/auth/v1/v2/login";
+const SEND_VERIFY_PATH = "user/sms/sendVerify";
+const DEFAULT_CAPTCHA_ID = "128cd93a6b8d582e3d066acbad4cf6e5";
+const SMS_TYPE_NEW_PHONE = "5";
 const DEVICE_LIST_PATH = "bind/bind/getDeviceByUserId";
 const P2P_INFO_PATH = "bind/bind/getScP2pInfo";
 const DEVICE_STATUS_PATH = "bind/bind/getTencentDeviceStatus";
@@ -226,21 +236,27 @@ export class UpstreamClient {
     return { response, body: asObject(parsed) ?? {} };
   }
 
-  /** `user/api/auth/v1/v2/login` (mode 1). */
-  async login(phone: string, pwd: string): Promise<LoginResult> {
+  /** `user/api/auth/v1/v2/login` (mode 1). Optional `code` supplies the 6-digit SMS code. */
+  async login(phone: string, pwd: string, code?: string): Promise<LoginResult> {
     const cleanPhone = phone.trim();
     const cleanPwd = pwd.trim();
+    const cleanCode = code?.trim() ?? "";
+
+    const params: Record<string, string> = {
+      phone: cleanPhone,
+      pwd: cleanPwd,
+      phoneType: "0",
+      channel: "oss",
+      model: APP_MODEL,
+      uniqueDevice: this.uniqueDevice,
+    };
+    if (cleanCode.length > 0) {
+      params.code = cleanCode;
+    }
 
     let result: { response: Response; body: JsonObject };
     try {
-      result = await this.call(LOGIN_PATH, {
-        phone: cleanPhone,
-        pwd: cleanPwd,
-        phoneType: "0",
-        channel: "oss",
-        model: APP_MODEL,
-        uniqueDevice: this.uniqueDevice,
-      }, 1);
+      result = await this.call(LOGIN_PATH, params, 1);
     } catch (error) {
       return {
         ok: false,
@@ -278,6 +294,45 @@ export class UpstreamClient {
       uniqueDevice: this.uniqueDevice,
     };
     return { ok: true, credentials };
+  }
+
+  /** `user/sms/sendVerify` (mode 1, `CaptchaType.NEW_PHONE = 5`). */
+  async sendSmsVerify(phone: string, captcha: CaptchaValidatePayload): Promise<SendSmsResult> {
+    const cleanPhone = phone.trim();
+    const captchaId = captcha.captchaId?.trim() || DEFAULT_CAPTCHA_ID;
+
+    let result: { response: Response; body: JsonObject };
+    try {
+      result = await this.call(
+        SEND_VERIFY_PATH,
+        {
+          lotNumber: captcha.lotNumber,
+          captchaId,
+          captchaOutput: captcha.captchaOutput,
+          passToken: captcha.passToken,
+          genTime: captcha.genTime,
+          phone: cleanPhone,
+          type: SMS_TYPE_NEW_PHONE,
+        },
+        1,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "sms_send_failed",
+        message: error instanceof Error ? error.message : "发送验证码失败",
+      };
+    }
+
+    const { response, body } = result;
+    if (response.status === 200 && isSuccessFlag(body.is_success)) {
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      reason: "sms_send_failed",
+      message: pickString(body, "msg", "message") || "短信验证码发送失败，请重试",
+    };
   }
 
   /** `bind/bind/getDeviceByUserId` (mode 2), rebuilt through the strict browser whitelist. */

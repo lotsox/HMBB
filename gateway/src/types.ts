@@ -90,5 +90,17 @@ export interface SessionInfo {
   displayName?: string;
 }
 
+export interface CaptchaValidatePayload {
+  captchaId?: string;
+  lotNumber: string;
+  captchaOutput: string;
+  passToken: string;
+  genTime: string;
+}
+
+export type SendSmsResult =
+  | { ok: true }
+  | { ok: false; reason: "sms_send_failed"; message: string };
+
 /** Name of the HttpOnly browser session cookie. */
 export const SID_COOKIE = "sid";

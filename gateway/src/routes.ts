@@ -115,6 +115,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     const body = request.body;
     const phone = isRecord(body) && typeof body.phone === "string" ? body.phone.trim() : "";
     const pwd = isRecord(body) && typeof body.pwd === "string" ? body.pwd : "";
+    const code = isRecord(body) && typeof body.code === "string" ? body.code.trim() : "";
 
     if (phone.length === 0 || pwd.trim().length === 0) {
       return reply.code(400).send({
@@ -124,7 +125,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       });
     }
 
-    const result = await upstream.login(phone, pwd);
+    const result = await upstream.login(phone, pwd, code || undefined);
     if (!result.ok) {
       if (result.reason === "sms_verification_required") {
         return reply.code(403).send({
@@ -150,6 +151,77 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
     });
 
     return reply.code(200).send({ ok: true, displayName: session.displayName });
+  });
+
+  app.post("/api/auth/send-sms", async (request, reply) => {
+    const body = request.body;
+    const phone = isRecord(body) && typeof body.phone === "string" ? body.phone.trim() : "";
+    const rawCaptcha = isRecord(body) && isRecord(body.captcha) ? body.captcha : null;
+
+    if (phone.length === 0 || !rawCaptcha) {
+      return reply.code(400).send({
+        ok: false,
+        reason: "invalid_request",
+        message: "缺少手机号或人机验证参数",
+      });
+    }
+
+    const lotNumber =
+      typeof rawCaptcha.lotNumber === "string"
+        ? rawCaptcha.lotNumber
+        : typeof rawCaptcha.lot_number === "string"
+          ? rawCaptcha.lot_number
+          : "";
+    const captchaOutput =
+      typeof rawCaptcha.captchaOutput === "string"
+        ? rawCaptcha.captchaOutput
+        : typeof rawCaptcha.captcha_output === "string"
+          ? rawCaptcha.captcha_output
+          : "";
+    const passToken =
+      typeof rawCaptcha.passToken === "string"
+        ? rawCaptcha.passToken
+        : typeof rawCaptcha.pass_token === "string"
+          ? rawCaptcha.pass_token
+          : "";
+    const genTime =
+      typeof rawCaptcha.genTime === "string"
+        ? rawCaptcha.genTime
+        : typeof rawCaptcha.gen_time === "string"
+          ? rawCaptcha.gen_time
+          : "";
+    const captchaId =
+      typeof rawCaptcha.captchaId === "string"
+        ? rawCaptcha.captchaId
+        : typeof rawCaptcha.captcha_id === "string"
+          ? rawCaptcha.captcha_id
+          : undefined;
+
+    if (!lotNumber || !captchaOutput || !passToken || !genTime) {
+      return reply.code(400).send({
+        ok: false,
+        reason: "invalid_request",
+        message: "人机验证参数不完整，请重新完成滑动验证",
+      });
+    }
+
+    const result = await upstream.sendSmsVerify(phone, {
+      captchaId,
+      lotNumber,
+      captchaOutput,
+      passToken,
+      genTime,
+    });
+
+    if (!result.ok) {
+      return reply.code(400).send({
+        ok: false,
+        reason: result.reason,
+        message: result.message,
+      });
+    }
+
+    return reply.code(200).send({ ok: true });
   });
 
   app.post("/api/auth/logout", async (request, reply) => {

@@ -1,20 +1,178 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { ApiError, describeError, IS_MOCK, login } from "../api";
+import { onBeforeUnmount, ref } from "vue";
+import { ApiError, describeError, IS_MOCK, login, sendSmsVerify } from "../api";
 import Icon from "../components/Icon.vue";
 import { navigate, routes } from "../router";
 import { session } from "../store";
 import { SMS_VERIFICATION_MESSAGE } from "../types";
 
+const CAPTCHA_ID = "128cd93a6b8d582e3d066acbad4cf6e5";
+
+interface AlicomCaptchaInstance {
+  onReady(cb: () => void): AlicomCaptchaInstance;
+  onSuccess(cb: () => void): AlicomCaptchaInstance;
+  onError(cb: (err: unknown) => void): AlicomCaptchaInstance;
+  onClose(cb: () => void): AlicomCaptchaInstance;
+  showCaptcha(): void;
+  getValidate(): {
+    captcha_id?: string;
+    lot_number?: string;
+    captcha_output?: string;
+    pass_token?: string;
+    gen_time?: string;
+  } | false;
+  destroy?(): void;
+}
+
+declare global {
+  interface Window {
+    initAlicom4?: (
+      config: Record<string, unknown>,
+      handler: (captchaObj: AlicomCaptchaInstance) => void,
+    ) => void;
+  }
+}
+
 const phone = ref("");
 const pwd = ref("");
 const showPwd = ref(false);
+const smsRequired = ref(false);
+const smsCode = ref("");
+const sendingSms = ref(false);
+const smsCooldown = ref(0);
+const infoMsg = ref("");
 const submitting = ref(false);
 const error = ref("");
+
+let cooldownTimer: ReturnType<typeof setInterval> | null = null;
+let activeCaptcha: AlicomCaptchaInstance | null = null;
+
+function stopCooldown(): void {
+  if (cooldownTimer !== null) {
+    clearInterval(cooldownTimer);
+    cooldownTimer = null;
+  }
+}
+
+function startCooldown(seconds = 60): void {
+  stopCooldown();
+  smsCooldown.value = seconds;
+  cooldownTimer = setInterval(() => {
+    smsCooldown.value -= 1;
+    if (smsCooldown.value <= 0) {
+      smsCooldown.value = 0;
+      stopCooldown();
+    }
+  }, 1000);
+}
+
+onBeforeUnmount(() => {
+  stopCooldown();
+  try {
+    activeCaptcha?.destroy?.();
+  } catch {
+    // ignore
+  }
+  activeCaptcha = null;
+});
+
+async function triggerSendSms(): Promise<void> {
+  if (sendingSms.value || smsCooldown.value > 0) return;
+  error.value = "";
+  infoMsg.value = "";
+
+  const trimmedPhone = phone.value.trim();
+  if (!/^1\d{10}$/.test(trimmedPhone)) {
+    error.value = "请输入 11 位手机号";
+    return;
+  }
+
+  if (IS_MOCK) {
+    sendingSms.value = true;
+    try {
+      await sendSmsVerify(trimmedPhone, {
+        captchaId: CAPTCHA_ID,
+        lotNumber: "mock-lot",
+        captchaOutput: "mock-out",
+        passToken: "mock-pass",
+        genTime: String(Math.floor(Date.now() / 1000)),
+      });
+      infoMsg.value = "演示模式：短信验证码已发送，输入任意 4~6 位数字即可登录。";
+      startCooldown(60);
+    } catch (err) {
+      error.value = describeError(err);
+    } finally {
+      sendingSms.value = false;
+    }
+    return;
+  }
+
+  if (typeof window.initAlicom4 !== "function") {
+    error.value = "人机验证脚本未加载，请刷新页面重试";
+    return;
+  }
+
+  sendingSms.value = true;
+  try {
+    activeCaptcha?.destroy?.();
+  } catch {
+    // ignore
+  }
+  activeCaptcha = null;
+
+  window.initAlicom4(
+    {
+      captchaId: CAPTCHA_ID,
+      product: "bind",
+      language: "zho",
+      hideSuccess: true,
+      protocol: "https://",
+    },
+    (captchaObj) => {
+      activeCaptcha = captchaObj;
+      captchaObj
+        .onReady(() => {
+          captchaObj.showCaptcha();
+        })
+        .onSuccess(async () => {
+          const validate = captchaObj.getValidate();
+          if (!validate || !validate.lot_number || !validate.captcha_output || !validate.pass_token || !validate.gen_time) {
+            error.value = "人机验证返回参数不完整，请重试";
+            sendingSms.value = false;
+            return;
+          }
+          try {
+            await sendSmsVerify(trimmedPhone, {
+              captchaId: validate.captcha_id || CAPTCHA_ID,
+              lotNumber: validate.lot_number,
+              captchaOutput: validate.captcha_output,
+              passToken: validate.pass_token,
+              genTime: validate.gen_time,
+            });
+            infoMsg.value = "短信验证码已发送，请查收手机短信并输入验证码。";
+            startCooldown(60);
+          } catch (err) {
+            error.value = describeError(err);
+          } finally {
+            sendingSms.value = false;
+          }
+        })
+        .onClose(() => {
+          sendingSms.value = false;
+        })
+        .onError((err) => {
+          const detail = err && typeof err === "object" && "msg" in err ? String((err as { msg: unknown }).msg) : "";
+          error.value = detail ? `人机验证失败：${detail}` : "人机验证加载失败，请重试";
+          sendingSms.value = false;
+        });
+    },
+  );
+}
 
 async function submit(): Promise<void> {
   if (submitting.value) return;
   error.value = "";
+  infoMsg.value = "";
 
   const trimmedPhone = phone.value.trim();
   if (!/^1\d{10}$/.test(trimmedPhone)) {
@@ -25,18 +183,26 @@ async function submit(): Promise<void> {
     error.value = "请输入密码";
     return;
   }
+  if (smsRequired.value && smsCode.value.trim().length < 4) {
+    error.value = "请输入手机收到的短信验证码";
+    return;
+  }
 
   submitting.value = true;
   try {
-    const info = await login(trimmedPhone, pwd.value);
+    const info = await login(trimmedPhone, pwd.value, smsRequired.value ? smsCode.value.trim() : undefined);
     session.value = info;
     pwd.value = "";
+    smsCode.value = "";
+    smsRequired.value = false;
     navigate(routes.devices);
   } catch (err) {
-    error.value =
-      err instanceof ApiError && err.reason === "sms_verification_required"
-        ? SMS_VERIFICATION_MESSAGE
-        : describeError(err);
+    if (err instanceof ApiError && err.reason === "sms_verification_required") {
+      smsRequired.value = true;
+      infoMsg.value = SMS_VERIFICATION_MESSAGE;
+    } else {
+      error.value = describeError(err);
+    }
   } finally {
     submitting.value = false;
   }
@@ -115,6 +281,47 @@ async function submit(): Promise<void> {
           </span>
         </label>
 
+        <div v-if="smsRequired" class="field">
+          <span class="field__label">短信验证码</span>
+          <div class="sms-row">
+            <span class="input-wrap sms-row__input">
+              <span class="input-wrap__icon"><Icon name="shield" :size="16" /></span>
+              <input
+                v-model="smsCode"
+                class="input input--with-icon"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="6"
+                placeholder="请输入 6 位验证码"
+                :disabled="submitting"
+              />
+            </span>
+            <button
+              type="button"
+              class="btn btn--secondary sms-row__btn"
+              :disabled="sendingSms || smsCooldown > 0 || submitting"
+              @click="triggerSendSms"
+            >
+              <span v-if="sendingSms" class="spinner spinner--sm" />
+              <span>
+                {{
+                  sendingSms
+                    ? "验证中…"
+                    : smsCooldown > 0
+                      ? `${smsCooldown}s 后重试`
+                      : "获取验证码"
+                }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <p v-if="infoMsg" class="alert alert--info" role="status">
+          <Icon name="info" :size="16" />
+          <span>{{ infoMsg }}</span>
+        </p>
+
         <p v-if="error" class="alert alert--error" role="alert">
           <Icon name="error" :size="16" />
           <span>{{ error }}</span>
@@ -123,14 +330,14 @@ async function submit(): Promise<void> {
         <div v-if="IS_MOCK" class="alert alert--info">
           <Icon name="info" :size="16" />
           <span>
-            演示模式：任意 11 位手机号与密码均可登录；密码填 <code>sms</code> 可预览短信验证提示。
+            演示模式：任意 11 位手机号与密码均可登录；密码填 <code>sms</code> 可体验短信验证流程。
           </span>
         </div>
 
         <button class="btn btn--primary btn--lg btn--block" type="submit" :disabled="submitting">
           <span v-if="submitting" class="spinner spinner--sm" />
           <Icon v-else name="logout" :size="16" />
-          <span>{{ submitting ? "登录中…" : "登录" }}</span>
+          <span>{{ submitting ? "登录中…" : smsRequired ? "验证并登录" : "登录" }}</span>
         </button>
 
         <p class="login__foot">
@@ -278,6 +485,22 @@ async function submit(): Promise<void> {
 
 .login__foot .icon {
   margin-top: 2px;
+}
+
+.sms-row {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.sms-row__input {
+  flex: 1 1 auto;
+}
+
+.sms-row__btn {
+  flex: 0 0 auto;
+  min-width: 112px;
+  white-space: nowrap;
 }
 
 @media (max-width: 960px) {

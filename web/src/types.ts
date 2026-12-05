@@ -83,4 +83,12 @@ export const PROTOCOL_LABEL: Record<Protocol, string> = {
   unknown: "未知协议",
 };
 
-export const SMS_VERIFICATION_MESSAGE = "该账号需要短信验证，请先在手机 App 完成验证后再试";
+export interface CaptchaValidatePayload {
+  captchaId?: string;
+  lotNumber: string;
+  captchaOutput: string;
+  passToken: string;
+  genTime: string;
+}
+
+export const SMS_VERIFICATION_MESSAGE = "检测到新设备登录，请完成短信验证后继续";
