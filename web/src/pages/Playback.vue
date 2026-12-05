@@ -6,8 +6,11 @@ import {
   describeError,
   getPlaybackRecords,
   getPlaybackStream,
+  getWebdavStatus,
   IS_MOCK,
+  savePlaybackToWebdav,
   sendCommand,
+  testWebdav,
 } from "../api";
 import Icon from "../components/Icon.vue";
 import SegmentedControl from "../components/SegmentedControl.vue";
@@ -607,6 +610,156 @@ function saveSegment(seg: PlaybackSegment): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* WebDAV saving & configuration                                        */
+/* ------------------------------------------------------------------ */
+
+const WEBDAV_STORAGE_KEY = "hmbb:webdav";
+
+interface SavedWebdavPrefs {
+  url: string;
+  username: string;
+  password: string;
+  basePath: string;
+  remember: boolean;
+  useServerConfig: boolean;
+}
+
+function loadWebdavPrefs(): SavedWebdavPrefs {
+  try {
+    const raw = window.localStorage.getItem(WEBDAV_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedWebdavPrefs>;
+      return {
+        url: typeof parsed.url === "string" ? parsed.url : "",
+        username: typeof parsed.username === "string" ? parsed.username : "",
+        password: typeof parsed.password === "string" ? parsed.password : "",
+        basePath: typeof parsed.basePath === "string" && parsed.basePath ? parsed.basePath : "/hmbb-playback",
+        remember: parsed.remember !== false,
+        useServerConfig: Boolean(parsed.useServerConfig),
+      };
+    }
+  } catch {
+    // ignore invalid localStorage data
+  }
+  return {
+    url: "",
+    username: "",
+    password: "",
+    basePath: "/hmbb-playback",
+    remember: true,
+    useServerConfig: false,
+  };
+}
+
+const initialWebdav = loadWebdavPrefs();
+const webdavUrl = ref(initialWebdav.url);
+const webdavUser = ref(initialWebdav.username);
+const webdavPass = ref(initialWebdav.password);
+const webdavBasePath = ref(initialWebdav.basePath);
+const webdavRemember = ref(initialWebdav.remember);
+const webdavUseServer = ref(initialWebdav.useServerConfig);
+const webdavServerConfigured = ref(false);
+const webdavSettingsOpen = ref(false);
+const webdavTesting = ref(false);
+const webdavSaving = ref(false);
+const webdavLastSaved = ref("");
+
+function persistWebdavPrefs(): void {
+  try {
+    if (!webdavRemember.value) {
+      window.localStorage.removeItem(WEBDAV_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      WEBDAV_STORAGE_KEY,
+      JSON.stringify({
+        url: webdavUrl.value.trim(),
+        username: webdavUser.value.trim(),
+        password: webdavPass.value,
+        basePath: webdavBasePath.value.trim() || "/hmbb-playback",
+        remember: true,
+        useServerConfig: webdavUseServer.value,
+      }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+watch([webdavUrl, webdavUser, webdavPass, webdavBasePath, webdavRemember, webdavUseServer], persistWebdavPrefs);
+
+function buildWebdavPayload() {
+  return {
+    url: webdavUrl.value.trim(),
+    username: webdavUser.value.trim(),
+    password: webdavPass.value,
+    basePath: webdavBasePath.value.trim() || "/hmbb-playback",
+    useServerConfig: webdavUseServer.value,
+  };
+}
+
+async function initWebdavStatus(): Promise<void> {
+  try {
+    const status = await getWebdavStatus();
+    webdavServerConfigured.value = status.serverConfigured;
+    if (status.serverConfigured && !webdavUrl.value.trim()) {
+      webdavUseServer.value = true;
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function runWebdavTest(): Promise<void> {
+  if (webdavTesting.value) return;
+  webdavTesting.value = true;
+  try {
+    const res = await testWebdav(buildWebdavPayload());
+    toast.success(res.message || "WebDAV 连接成功");
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : describeError(err));
+  } finally {
+    webdavTesting.value = false;
+  }
+}
+
+async function saveToWebdav(startSec: number, durationSec: number): Promise<void> {
+  if (webdavSaving.value) return;
+  if (!webdavUseServer.value && !webdavUrl.value.trim()) {
+    webdavSettingsOpen.value = true;
+    toast.warning("请先填写 WebDAV 服务器地址");
+    return;
+  }
+  const clampedDuration = Math.min(1800, Math.max(10, Math.round(durationSec)));
+  webdavSaving.value = true;
+  webdavLastSaved.value = "";
+  try {
+    const res = await savePlaybackToWebdav(props.deviceId, startSec, clampedDuration, buildWebdavPayload());
+    const sizeMb = (res.bytes / (1024 * 1024)).toFixed(2);
+    webdavLastSaved.value = `${res.remotePath} (${sizeMb} MB)`;
+    toast.success(`已保存到 WebDAV：${res.remotePath}`);
+  } catch (err) {
+    toast.error(err instanceof ApiError ? err.message : describeError(err));
+  } finally {
+    webdavSaving.value = false;
+  }
+}
+
+function saveCurrentToWebdav(): void {
+  const start = saveStartTime.value ?? playheadSec.value ?? daySegments.value[0]?.startTime;
+  if (!start) {
+    toast.warning("请先选择一个有录像的时间点");
+    return;
+  }
+  void saveToWebdav(start, saveDurationSec.value);
+}
+
+function saveSegmentToWebdav(seg: PlaybackSegment): void {
+  const duration = Math.min(1800, Math.max(10, seg.endTime - seg.startTime));
+  void saveToWebdav(seg.startTime, duration);
+}
+
+/* ------------------------------------------------------------------ */
 /* Load records index                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -677,6 +830,7 @@ watch(
 onMounted(() => {
   document.addEventListener("fullscreenchange", syncFullscreenState);
   document.addEventListener("webkitfullscreenchange", syncFullscreenState);
+  void initWebdavStatus();
   void loadRecords();
 });
 
@@ -931,15 +1085,82 @@ onBeforeUnmount(() => {
                 aria-label="保存时长"
               />
             </div>
-            <button
-              class="btn btn--primary btn--block"
-              type="button"
-              :disabled="saving || (!saveStartTime && daySegments.length === 0)"
-              @click="saveCurrentSelection"
-            >
-              <Icon name="download" :size="16" />
-              <span>{{ saving ? "正在准备下载…" : "下载保存该段视频" }}</span>
-            </button>
+            <div class="save-box__actions">
+              <button
+                class="btn btn--primary"
+                type="button"
+                :disabled="saving || webdavSaving || (!saveStartTime && daySegments.length === 0)"
+                @click="saveCurrentSelection"
+              >
+                <Icon name="download" :size="16" />
+                <span>{{ saving ? "正在准备…" : "下载到本地" }}</span>
+              </button>
+              <button
+                class="btn btn--ghost"
+                type="button"
+                :disabled="webdavSaving || saving || (!saveStartTime && daySegments.length === 0)"
+                @click="saveCurrentToWebdav"
+              >
+                <Icon name="cloud" :size="16" />
+                <span>{{ webdavSaving ? "正在上传…" : "保存到 WebDAV" }}</span>
+              </button>
+            </div>
+
+            <div class="webdav-cfg">
+              <button
+                class="webdav-cfg__toggle"
+                type="button"
+                @click="webdavSettingsOpen = !webdavSettingsOpen"
+              >
+                <span>{{ webdavSettingsOpen ? "收起 WebDAV 设置" : "配置 WebDAV 服务器" }}</span>
+                <span v-if="webdavUseServer && webdavServerConfigured" class="badge badge--sm badge--success">已用网关预设</span>
+                <span v-else-if="webdavUrl.trim()" class="badge badge--sm badge--accent">已配置</span>
+              </button>
+
+              <div v-if="webdavSettingsOpen" class="webdav-cfg__form">
+                <label v-if="webdavServerConfigured" class="webdav-cfg__check">
+                  <input v-model="webdavUseServer" type="checkbox" />
+                  <span>使用网关环境变量预设的 WebDAV</span>
+                </label>
+                <template v-if="!webdavUseServer || !webdavServerConfigured">
+                  <input
+                    v-model="webdavUrl"
+                    class="webdav-cfg__input"
+                    type="url"
+                    placeholder="WebDAV 地址（如 http://192.168.1.10:5244/dav）"
+                  />
+                  <div class="webdav-cfg__grid">
+                    <input v-model="webdavUser" class="webdav-cfg__input" type="text" placeholder="用户名" />
+                    <input v-model="webdavPass" class="webdav-cfg__input" type="password" placeholder="密码" />
+                  </div>
+                </template>
+                <input
+                  v-model="webdavBasePath"
+                  class="webdav-cfg__input"
+                  type="text"
+                  placeholder="保存子目录（默认 /hmbb-playback）"
+                />
+                <div class="webdav-cfg__foot">
+                  <label class="webdav-cfg__check">
+                    <input v-model="webdavRemember" type="checkbox" />
+                    <span>记住配置</span>
+                  </label>
+                  <button
+                    class="btn btn--ghost btn--xs"
+                    type="button"
+                    :disabled="webdavTesting"
+                    @click="runWebdavTest"
+                  >
+                    {{ webdavTesting ? "测试中…" : "测试连接" }}
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="webdavLastSaved" class="webdav-cfg__saved mono">
+                已保存：{{ webdavLastSaved }}
+              </p>
+            </div>
+
             <p class="save-box__hint">
               按 FLV 帧边界无损直出保存（无需转码），可用 VLC / PotPlayer / IINA 直接播放。
             </p>
@@ -969,12 +1190,22 @@ onBeforeUnmount(() => {
                 <button
                   class="icon-btn icon-btn--xs"
                   type="button"
-                  title="保存该片段"
-                  aria-label="保存该片段"
-                  :disabled="saving"
+                  title="下载该片段到本地"
+                  aria-label="下载该片段到本地"
+                  :disabled="saving || webdavSaving"
                   @click="saveSegment(seg)"
                 >
                   <Icon name="download" :size="15" />
+                </button>
+                <button
+                  class="icon-btn icon-btn--xs"
+                  type="button"
+                  title="保存该片段到 WebDAV"
+                  aria-label="保存该片段到 WebDAV"
+                  :disabled="webdavSaving || saving"
+                  @click="saveSegmentToWebdav(seg)"
+                >
+                  <Icon name="cloud" :size="15" />
                 </button>
               </div>
             </div>
@@ -1333,6 +1564,79 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--text-3);
   line-height: 1.5;
+}
+
+.save-box__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.webdav-cfg {
+  display: grid;
+  gap: 8px;
+}
+
+.webdav-cfg__toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 2px;
+  background: none;
+  border: none;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.webdav-cfg__toggle:hover {
+  color: var(--text);
+}
+
+.webdav-cfg__form {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.webdav-cfg__grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.webdav-cfg__input {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(10, 14, 19, 0.7);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.webdav-cfg__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.webdav-cfg__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.webdav-cfg__saved {
+  font-size: 11px;
+  color: var(--success, #34d399);
+  word-break: break-all;
 }
 
 .seg-list {

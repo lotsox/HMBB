@@ -19,6 +19,7 @@ import {
 import { registerRoutes } from "./routes.js";
 import { SessionStore } from "./session.js";
 import { UpstreamClient } from "./upstream.js";
+import type { WebdavEnvDefaults } from "./webdav.js";
 
 export const DEFAULT_PORT = 19000;
 export const DEFAULT_HOST = "127.0.0.1";
@@ -34,6 +35,8 @@ export interface BuildAppDeps {
   nowFn?: () => number;
   /** Optional Fastify logger (off by default so tests stay quiet). */
   logger?: boolean;
+  /** Optional WebDAV env defaults (injected in tests). */
+  webdavEnv?: WebdavEnvDefaults;
 }
 
 function webDistDirectory(): string {
@@ -55,7 +58,7 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
   const sessions = new SessionStore({ nowFn });
   const upstream = new UpstreamClient({ fetchFn, nowFn, baseUrl: deps.upstreamOrigin });
 
-  registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn });
+  registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn, webdavEnv: deps.webdavEnv });
 
   app.setErrorHandler((error, request, reply) => {
     request.log.error(error);

@@ -74,6 +74,27 @@ export interface PlaybackStreamResponse {
   expiresIn: number;
 }
 
+export interface WebdavConfigInput {
+  url?: string;
+  username?: string;
+  password?: string;
+  basePath?: string;
+  useServerConfig?: boolean;
+}
+
+export interface WebdavStatusResponse {
+  ok: true;
+  serverConfigured: boolean;
+  basePath: string;
+}
+
+export interface WebdavSaveResponse {
+  ok: true;
+  remotePath: string;
+  bytes: number;
+  duration: number;
+}
+
 export interface LiveTencentResponse {
   ok: true;
   mode: "tencent";

@@ -33,6 +33,16 @@ import {
   type DeviceItem,
   type PlaybackGrant,
 } from "./types.js";
+import {
+  type WebdavConfigInput,
+  type WebdavEnvDefaults,
+  WebdavError,
+  readWebdavEnvDefaults,
+  resolveWebdavConfig,
+  sanitizePathSegment,
+  testWebdavConnection,
+  uploadFlvStreamToWebdav,
+} from "./webdav.js";
 
 /** Playback grants are valid for one minute; the client re-requests before expiry. */
 export const PLAYBACK_GRANT_TTL_MS = 60_000;
@@ -44,6 +54,7 @@ export interface RouteDependencies {
   relayOrigin: string;
   fetchFn: typeof fetch;
   nowFn: () => number;
+  webdavEnv?: WebdavEnvDefaults;
 }
 
 const UNAUTHORIZED = { ok: false as const, reason: "unauthorized" };
@@ -213,6 +224,7 @@ async function ensureDevicesLoaded(
 
 export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): void {
   const { sessions, upstream, relayOrigin, fetchFn, nowFn } = deps;
+  const webdavEnv = deps.webdavEnv ?? readWebdavEnvDefaults();
 
   /* ------------------------------------------------------------------ auth */
 
@@ -957,6 +969,299 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       return reply.code(502).send({ ok: false, reason: "relay_unavailable", message });
     }
   });
+
+  /* --------------------------------------------------------------- webdav */
+
+  function parseWebdavInput(raw: unknown): WebdavConfigInput | undefined {
+    if (!isRecord(raw)) return undefined;
+    return {
+      url: typeof raw.url === "string" ? raw.url : undefined,
+      username: typeof raw.username === "string" ? raw.username : undefined,
+      password: typeof raw.password === "string" ? raw.password : undefined,
+      basePath: typeof raw.basePath === "string" ? raw.basePath : undefined,
+      useServerConfig: typeof raw.useServerConfig === "boolean" ? raw.useServerConfig : undefined,
+    };
+  }
+
+  function formatUtcOffsetParts(unixSec: number, offsetHours = 8): { dateStr: string; timeStr: string } {
+    const d = new Date((unixSec + Math.round(offsetHours * 3600)) * 1000);
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    return {
+      dateStr: `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`,
+      timeStr: `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`,
+    };
+  }
+
+  app.get("/api/webdav/status", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+    return reply.code(200).send({
+      ok: true,
+      serverConfigured: webdavEnv.url.length > 0,
+      basePath: webdavEnv.basePath || "/hmbb-playback",
+    });
+  });
+
+  app.post("/api/webdav/test", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const body = isRecord(request.body) ? request.body : undefined;
+    let config;
+    try {
+      config = resolveWebdavConfig(parseWebdavInput(body), webdavEnv);
+    } catch (error) {
+      if (error instanceof WebdavError) {
+        return reply.code(error.status ?? 400).send({
+          ok: false,
+          reason: "webdav_invalid",
+          message: error.message,
+        });
+      }
+      throw error;
+    }
+
+    try {
+      await testWebdavConnection(fetchFn, config);
+      return reply.code(200).send({ ok: true, message: "WebDAV 连接成功" });
+    } catch (error) {
+      const status = error instanceof WebdavError ? (error.status ?? 502) : 502;
+      const message = error instanceof Error ? error.message : "WebDAV 连接测试失败";
+      return reply.code(status).send({ ok: false, reason: "webdav_error", message });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/api/devices/:id/playback/save-webdav",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
+
+      if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
+      const device = deviceOrForbidden(session, request.params.id, reply);
+      if (!device) return reply;
+
+      if (device.protocol === "tutk") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "旧版 TUTK 设备暂不支持网页回放保存",
+        });
+      }
+      if (!device.online) {
+        return reply.code(409).send({ ok: false, reason: "offline", message: "设备当前离线" });
+      }
+      if (device.p2pDeviceName.length === 0 || device.productId.length === 0) {
+        return reply.code(422).send({ ok: false, reason: "missing_fields", message: "设备缺少 P2P 参数" });
+      }
+      if (device.protocol !== "tencent") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "暂不支持该设备的回放协议",
+        });
+      }
+
+      const body = isRecord(request.body) ? request.body : undefined;
+      const startTime = parsePositiveInt(body?.startTime);
+      if (startTime === null) {
+        return reply.code(400).send({
+          ok: false,
+          reason: "invalid_start_time",
+          message: "无效的回放起始时间",
+        });
+      }
+
+      let durationSec = 60;
+      if (body?.duration !== undefined) {
+        const parsedDuration = parsePositiveInt(body.duration);
+        if (parsedDuration === null || parsedDuration < 10 || parsedDuration > 1800) {
+          return reply.code(400).send({
+            ok: false,
+            reason: "invalid_duration",
+            message: "保存时长须在 10 到 1800 秒之间",
+          });
+        }
+        durationSec = parsedDuration;
+      }
+
+      let webdavConfig;
+      try {
+        webdavConfig = resolveWebdavConfig(parseWebdavInput(body?.webdav), webdavEnv);
+      } catch (error) {
+        if (error instanceof WebdavError) {
+          return reply.code(error.status ?? 400).send({
+            ok: false,
+            reason: "webdav_invalid",
+            message: error.message,
+          });
+        }
+        throw error;
+      }
+
+      let xp2pInfo: string | undefined;
+      try {
+        xp2pInfo = await upstream.getP2pInfo(session, device);
+      } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          return handleSessionExpired(error, session, request, reply, sessions);
+        }
+        const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+        return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+      }
+      if (session.isDestroyed) {
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+      if (!xp2pInfo) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "未获取到 XP2P 票据",
+        });
+      }
+
+      const grant: PlaybackGrant = {
+        deviceId: device.deviceId,
+        xp2pInfo,
+        productId: device.productId,
+        p2pDeviceName: device.p2pDeviceName,
+        quality: DEFAULT_LIVE_QUALITY,
+        mode: "playback",
+        startTime,
+        expiresAt: nowFn() + PLAYBACK_GRANT_TTL_MS,
+      };
+
+      const relayController = new AbortController();
+      const uploadController = new AbortController();
+      const unregisterRelay = session.registerStream(relayController);
+      const unregisterUpload = session.registerStream(uploadController);
+      if (relayController.signal.aborted || uploadController.signal.aborted) {
+        unregisterRelay();
+        unregisterUpload();
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+
+      let cleaned = false;
+      let intentionalStop = false;
+      const wallClockTimer = setTimeout(
+        () => {
+          intentionalStop = true;
+          relayController.abort();
+          uploadController.abort();
+        },
+        Math.max(60_000, durationSec * 2_000 + 30_000),
+      );
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(wallClockTimer);
+        unregisterRelay();
+        unregisterUpload();
+      };
+      reply.raw.once("close", () => {
+        if (!reply.raw.writableEnded) {
+          relayController.abort();
+          uploadController.abort();
+        }
+        cleanup();
+      });
+
+      try {
+        const upstreamResponse = await fetchRelayPlayback(
+          fetchFn,
+          relayOrigin,
+          grant,
+          startTime,
+          relayController.signal,
+        );
+        const source = toNodeReadable(upstreamResponse);
+        const limiter = createFlvDurationLimiter({
+          durationSec,
+          onLimitReached: () => {
+            intentionalStop = true;
+            relayController.abort();
+            source.unpipe(limiter);
+            source.destroy();
+          },
+        });
+        source.on("error", err => {
+          if (intentionalStop) return;
+          limiter.destroy(err);
+        });
+        source.pipe(limiter);
+
+        const { dateStr, timeStr } = formatUtcOffsetParts(startTime, 8);
+        const baseSegments = webdavConfig.basePath
+          .split("/")
+          .filter(Boolean)
+          .map(s => sanitizePathSegment(s, "hmbb-playback"));
+        const deviceSegment = sanitizePathSegment(
+          device.deviceName || device.deviceId,
+          device.deviceId,
+        );
+        const dirSegments = [...baseSegments, deviceSegment, dateStr];
+        const filename = `hmbb-${dateStr.replaceAll("-", "")}-${timeStr}-${durationSec}s.flv`;
+
+        const result = await uploadFlvStreamToWebdav(
+          fetchFn,
+          webdavConfig,
+          dirSegments,
+          filename,
+          limiter,
+          uploadController.signal,
+        );
+        cleanup();
+
+        if (result.bytes === 0) {
+          return reply.code(502).send({
+            ok: false,
+            reason: "empty_stream",
+            message: "未获取到有效回放视频数据，请确认该时间段存在录像",
+          });
+        }
+
+        return reply.code(200).send({
+          ok: true,
+          remotePath: result.remotePath,
+          bytes: result.bytes,
+          duration: durationSec,
+        });
+      } catch (error) {
+        cleanup();
+        if (uploadController.signal.aborted && !intentionalStop) {
+          return reply.code(499).send({ ok: false, reason: "client_closed" });
+        }
+        if (error instanceof WebdavError) {
+          return reply.code(error.status ?? 502).send({
+            ok: false,
+            reason: "webdav_error",
+            message: error.message,
+          });
+        }
+        if (error instanceof RelayError) {
+          return reply.code(502).send({
+            ok: false,
+            reason: "relay_unavailable",
+            message: error.message,
+          });
+        }
+        const message = error instanceof Error ? error.message : "保存到 WebDAV 失败";
+        return reply.code(502).send({ ok: false, reason: "webdav_error", message });
+      }
+    },
+  );
 
   /* --------------------------------------------------------------- command */
 

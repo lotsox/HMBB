@@ -39,6 +39,7 @@ interface FakeWorld {
   relayLive: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
   relayCommand: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
   relayRecords: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
+  webdavHandler?: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
 }
 
 function rawDevices(): Record<string, unknown>[] {
@@ -200,6 +201,10 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
       if (url.pathname === "/live") return world.relayLive(call, init);
       if (url.pathname === "/command") return world.relayCommand(call, init);
       if (url.pathname === "/records") return world.relayRecords(call, init);
+    }
+
+    if (url.origin === "https://dav.example.com" && world.webdavHandler) {
+      return world.webdavHandler(call, init);
     }
 
     return jsonResponse({ error: "unexpected fetch" }, 500);
@@ -1655,5 +1660,120 @@ describe("SD-card playback & clip download", () => {
     });
     expect(dlRes.statusCode).toBe(200);
     expect(dlRes.rawPayload.equals(fullFlv)).toBe(true);
+  });
+
+  it("tests WebDAV connectivity and rejects non-HTTP protocols or 401 auth", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+
+    const statusRes = await h.app.inject({
+      method: "GET",
+      url: "/api/webdav/status",
+      headers: { cookie },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json()).toEqual({ ok: true, serverConfigured: false, basePath: "/hmbb-playback" });
+
+    const badProto = await h.app.inject({
+      method: "POST",
+      url: "/api/webdav/test",
+      headers: { cookie },
+      payload: { url: "file:///etc/passwd" },
+    });
+    expect(badProto.statusCode).toBe(400);
+
+    h.world.webdavHandler = () => new Response(null, { status: 401 });
+    const badAuth = await h.app.inject({
+      method: "POST",
+      url: "/api/webdav/test",
+      headers: { cookie },
+      payload: { url: "https://dav.example.com/dav", username: "u", password: "wrong" },
+    });
+    expect(badAuth.statusCode).toBe(401);
+
+    h.world.webdavHandler = call => {
+      expect(call.method).toBe("PROPFIND");
+      expect(call.headers.authorization).toBe(`Basic ${Buffer.from("alice:s3cret").toString("base64")}`);
+      return new Response("", { status: 207 });
+    };
+    const okRes = await h.app.inject({
+      method: "POST",
+      url: "/api/webdav/test",
+      headers: { cookie },
+      payload: { url: "https://dav.example.com/dav", username: "alice", password: "s3cret" },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json()).toEqual({ ok: true, message: "WebDAV 连接成功" });
+  });
+
+  it("streams bounded FLV playback directly to WebDAV with MKCOL + PUT", async () => {
+    const h = await setup();
+    const { cookie } = await login(h);
+    await loadDevices(h, cookie);
+
+    const fullFlv = buildSyntheticFlv([
+      { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+      { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+      { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+      { type: 9, tsMs: 11_500, payload: Buffer.from("v10-cut") },
+    ]);
+    const expectedCut = buildSyntheticFlv([
+      { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+      { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+      { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+    ]);
+
+    h.world.relayLive = () =>
+      new Response(new Uint8Array(fullFlv), {
+        status: 200,
+        headers: { "content-type": "video/x-flv" },
+      });
+
+    const mkcolPaths: string[] = [];
+    let uploadedBytes = Buffer.alloc(0);
+    let putPath = "";
+
+    h.world.webdavHandler = async (call, init) => {
+      expect(call.headers.authorization).toBe(`Basic ${Buffer.from("alice:s3cret").toString("base64")}`);
+      if (call.method === "MKCOL") {
+        mkcolPaths.push(call.url.pathname);
+        return new Response(null, { status: 201 });
+      }
+      if (call.method === "PUT") {
+        putPath = call.url.pathname;
+        expect(call.headers["content-type"]).toBe("video/x-flv");
+        const buf = Buffer.from(
+          await new Response(init.body as NonNullable<RequestInit["body"]>).arrayBuffer(),
+        );
+        uploadedBytes = buf;
+        return new Response(null, { status: 201 });
+      }
+      return new Response(null, { status: 405 });
+    };
+
+    const res = await h.app.inject({
+      method: "POST",
+      url: "/api/devices/DEV-TENCENT/playback/save-webdav",
+      headers: { cookie },
+      payload: {
+        startTime: 1700000000,
+        duration: 10,
+        webdav: {
+          url: "https://dav.example.com/dav",
+          username: "alice",
+          password: "s3cret",
+          basePath: "/baby-cam",
+        },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.ok).toBe(true);
+    expect(body.bytes).toBe(expectedCut.length);
+    expect(body.duration).toBe(10);
+    expect(body.remotePath).toMatch(/^\/baby-cam\/.+\/\d{4}-\d{2}-\d{2}\/hmbb-\d{8}-\d{6}-10s\.flv$/);
+    expect(mkcolPaths.length).toBe(3);
+    expect(putPath).toContain("/dav/baby-cam/");
+    expect(uploadedBytes.equals(expectedCut)).toBe(true);
   });
 });

@@ -10,6 +10,9 @@ import type {
   PlaybackStreamResponse,
   SessionInfo,
   TrackMode,
+  WebdavConfigInput,
+  WebdavSaveResponse,
+  WebdavStatusResponse,
 } from "./types";
 
 /** `VITE_MOCK=1` → built-in mock data, no gateway required (standalone UI preview). */
@@ -156,6 +159,30 @@ const httpApi = {
     return request<PlaybackStreamResponse>(
       `/devices/${id}/playback/stream?startTime=${encodeURIComponent(String(Math.floor(startTime)))}`,
     );
+  },
+
+  async webdavStatus(): Promise<WebdavStatusResponse> {
+    return request<WebdavStatusResponse>("/webdav/status");
+  },
+
+  async testWebdav(config: WebdavConfigInput): Promise<{ ok: true; message?: string }> {
+    return request<{ ok: true; message?: string }>("/webdav/test", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+  },
+
+  async savePlaybackToWebdav(
+    deviceId: string,
+    startTime: number,
+    duration: number,
+    webdav: WebdavConfigInput,
+  ): Promise<WebdavSaveResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<WebdavSaveResponse>(`/devices/${id}/playback/save-webdav`, {
+      method: "POST",
+      body: JSON.stringify({ startTime: Math.floor(startTime), duration: Math.floor(duration), webdav }),
+    });
   },
 };
 
@@ -355,6 +382,32 @@ export const mockApi = {
     };
   },
 
+  async webdavStatus(): Promise<WebdavStatusResponse> {
+    await sleep(120);
+    return { ok: true, serverConfigured: false, basePath: "/hmbb-playback" };
+  },
+
+  async testWebdav(_config: WebdavConfigInput): Promise<{ ok: true; message?: string }> {
+    await jitter(250);
+    return { ok: true, message: "WebDAV 连接成功（演示模式）" };
+  },
+
+  async savePlaybackToWebdav(
+    deviceId: string,
+    startTime: number,
+    duration: number,
+    webdav: WebdavConfigInput,
+  ): Promise<WebdavSaveResponse> {
+    await jitter(500);
+    const base = (webdav.basePath || "/hmbb-playback").replace(/\/+$/, "");
+    return {
+      ok: true,
+      remotePath: `${base}/${deviceId}/hmbb-${Math.floor(startTime)}-${duration}s.flv`,
+      bytes: 4_194_304,
+      duration,
+    };
+  },
+
   settings(deviceId: string): MockSettings {
     return { ...(mockSettings.get(deviceId) ?? defaultSettings()) };
   },
@@ -388,3 +441,19 @@ export const getPlaybackRecords = (deviceId: string): Promise<PlaybackRecordsRes
 
 export const getPlaybackStream = (deviceId: string, startTime: number): Promise<PlaybackStreamResponse> =>
   IS_MOCK ? mockApi.playbackStream(deviceId, startTime) : httpApi.playbackStream(deviceId, startTime);
+
+export const getWebdavStatus = (): Promise<WebdavStatusResponse> =>
+  IS_MOCK ? mockApi.webdavStatus() : httpApi.webdavStatus();
+
+export const testWebdav = (config: WebdavConfigInput): Promise<{ ok: true; message?: string }> =>
+  IS_MOCK ? mockApi.testWebdav(config) : httpApi.testWebdav(config);
+
+export const savePlaybackToWebdav = (
+  deviceId: string,
+  startTime: number,
+  duration: number,
+  webdav: WebdavConfigInput,
+): Promise<WebdavSaveResponse> =>
+  IS_MOCK
+    ? mockApi.savePlaybackToWebdav(deviceId, startTime, duration, webdav)
+    : httpApi.savePlaybackToWebdav(deviceId, startTime, duration, webdav);
