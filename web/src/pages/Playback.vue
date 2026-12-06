@@ -6,10 +6,13 @@ import {
   describeError,
   getPlaybackRecords,
   getPlaybackStream,
+  getSambaStatus,
   getWebdavStatus,
   IS_MOCK,
+  savePlaybackToSamba,
   savePlaybackToWebdav,
   sendCommand,
+  testSamba,
   testWebdav,
 } from "../api";
 import Icon from "../components/Icon.vue";
@@ -711,7 +714,7 @@ function saveSegment(seg: PlaybackSegment): void {
 const selectedSegmentStarts = ref<number[]>([]);
 const batchChunkSec = ref<number>(1800);
 const batchActive = ref(false);
-const batchMode = ref<"webdav" | "local">("webdav");
+const batchMode = ref<"webdav" | "samba" | "local">("webdav");
 const batchTotal = ref(0);
 const batchDone = ref(0);
 const batchFailed = ref(0);
@@ -796,8 +799,8 @@ async function fetchAndSaveLocalChunk(
   }
 }
 
-async function startBatchSave(mode: "webdav" | "local"): Promise<void> {
-  if (batchActive.value || saving.value || webdavSaving.value) return;
+async function startBatchSave(mode: "webdav" | "samba" | "local"): Promise<void> {
+  if (batchActive.value || saving.value || webdavSaving.value || sambaSaving.value) return;
   if (selectedSegments.value.length === 0) {
     toast.warning("请先勾选至少一个录像片段");
     return;
@@ -805,6 +808,11 @@ async function startBatchSave(mode: "webdav" | "local"): Promise<void> {
   if (mode === "webdav" && !webdavUseServer.value && !webdavUrl.value.trim()) {
     webdavSettingsOpen.value = true;
     toast.warning("请先填写 WebDAV 服务器地址");
+    return;
+  }
+  if (mode === "samba" && !sambaUseServer.value && !sambaShare.value.trim()) {
+    sambaSettingsOpen.value = true;
+    toast.warning("请先填写 Samba 共享路径");
     return;
   }
 
@@ -819,6 +827,8 @@ async function startBatchSave(mode: "webdav" | "local"): Promise<void> {
 
   const runSeq = ++batchRunSeq;
   const targetDeviceId = props.deviceId;
+  const webdavSnapshot = mode === "webdav" ? buildWebdavPayload() : null;
+  const sambaSnapshot = mode === "samba" ? buildSambaPayload() : null;
   const controller = new AbortController();
   batchAbort = controller;
   batchActive.value = true;
@@ -839,7 +849,14 @@ async function startBatchSave(mode: "webdav" | "local"): Promise<void> {
           targetDeviceId,
           task.startTime,
           task.durationSec,
-          buildWebdavPayload(),
+          webdavSnapshot!,
+        );
+      } else if (mode === "samba") {
+        await savePlaybackToSamba(
+          targetDeviceId,
+          task.startTime,
+          task.durationSec,
+          sambaSnapshot!,
         );
       } else {
         await fetchAndSaveLocalChunk(
@@ -1027,6 +1044,170 @@ function saveSegmentToWebdav(seg: PlaybackSegment): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* Samba saving & configuration (passwords stay in memory only)         */
+/* ------------------------------------------------------------------ */
+
+const SAMBA_STORAGE_KEY = "hmbb:samba";
+
+interface SavedSambaPrefs {
+  share: string;
+  username: string;
+  domain: string;
+  basePath: string;
+  remember: boolean;
+  useServerConfig: boolean;
+}
+
+function loadSambaPrefs(): SavedSambaPrefs {
+  try {
+    const raw = window.localStorage.getItem(SAMBA_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<SavedSambaPrefs>;
+      return {
+        share: typeof parsed.share === "string" ? parsed.share : "",
+        username: typeof parsed.username === "string" ? parsed.username : "",
+        domain: typeof parsed.domain === "string" ? parsed.domain : "",
+        basePath: typeof parsed.basePath === "string" && parsed.basePath ? parsed.basePath : "/hmbb-playback",
+        remember: parsed.remember !== false,
+        useServerConfig: Boolean(parsed.useServerConfig),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    share: "",
+    username: "",
+    domain: "",
+    basePath: "/hmbb-playback",
+    remember: true,
+    useServerConfig: false,
+  };
+}
+
+const initialSamba = loadSambaPrefs();
+const sambaShare = ref(initialSamba.share);
+const sambaUser = ref(initialSamba.username);
+const sambaPass = ref("");
+const sambaDomain = ref(initialSamba.domain);
+const sambaBasePath = ref(initialSamba.basePath);
+const sambaRemember = ref(initialSamba.remember);
+const sambaUseServer = ref(initialSamba.useServerConfig);
+const sambaServerConfigured = ref(false);
+const sambaSettingsOpen = ref(false);
+const sambaTesting = ref(false);
+const sambaSaving = ref(false);
+const sambaLastSaved = ref("");
+
+function persistSambaPrefs(): void {
+  try {
+    if (!sambaRemember.value) {
+      window.localStorage.removeItem(SAMBA_STORAGE_KEY);
+      return;
+    }
+    window.localStorage.setItem(
+      SAMBA_STORAGE_KEY,
+      JSON.stringify({
+        share: sambaShare.value.trim(),
+        username: sambaUser.value.trim(),
+        domain: sambaDomain.value.trim(),
+        basePath: sambaBasePath.value.trim() || "/hmbb-playback",
+        remember: true,
+        useServerConfig: sambaUseServer.value,
+      }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+watch([sambaShare, sambaUser, sambaDomain, sambaBasePath, sambaRemember, sambaUseServer], persistSambaPrefs);
+
+function buildSambaPayload() {
+  if (sambaUseServer.value && sambaServerConfigured.value) {
+    return {
+      useServerConfig: true,
+      basePath: sambaBasePath.value.trim() || "/hmbb-playback",
+    };
+  }
+  return {
+    share: sambaShare.value.trim(),
+    username: sambaUser.value.trim(),
+    password: sambaPass.value,
+    domain: sambaDomain.value.trim(),
+    basePath: sambaBasePath.value.trim() || "/hmbb-playback",
+    useServerConfig: false,
+  };
+}
+
+async function initSambaStatus(): Promise<void> {
+  try {
+    const status = await getSambaStatus();
+    sambaServerConfigured.value = status.serverConfigured;
+    if (status.serverConfigured && !sambaShare.value.trim()) {
+      sambaUseServer.value = true;
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+async function runSambaTest(): Promise<void> {
+  if (sambaTesting.value) return;
+  sambaTesting.value = true;
+  try {
+    const res = await testSamba(buildSambaPayload());
+    toast.success(res.message || "Samba 连接成功");
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 400 || err.status === 401 || err.status === 403)) {
+      sambaSettingsOpen.value = true;
+    }
+    toast.error(err instanceof ApiError ? err.message : describeError(err));
+  } finally {
+    sambaTesting.value = false;
+  }
+}
+
+async function saveToSamba(startSec: number, durationSec: number): Promise<void> {
+  if (sambaSaving.value) return;
+  if (!sambaUseServer.value && !sambaShare.value.trim()) {
+    sambaSettingsOpen.value = true;
+    toast.warning("请先填写 Samba 共享路径");
+    return;
+  }
+  const clampedDuration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, Math.round(durationSec)));
+  sambaSaving.value = true;
+  sambaLastSaved.value = "";
+  try {
+    const res = await savePlaybackToSamba(props.deviceId, startSec, clampedDuration, buildSambaPayload());
+    const sizeMb = (res.bytes / (1024 * 1024)).toFixed(2);
+    sambaLastSaved.value = `${res.remotePath} (${sizeMb} MB)`;
+    toast.success(`已保存到 Samba：${res.remotePath}`);
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 400 || err.status === 401 || err.status === 403)) {
+      sambaSettingsOpen.value = true;
+    }
+    toast.error(err instanceof ApiError ? err.message : describeError(err));
+  } finally {
+    sambaSaving.value = false;
+  }
+}
+
+function saveCurrentToSamba(): void {
+  const start = saveStartTime.value ?? playheadSec.value ?? daySegments.value[0]?.startTime;
+  if (!start) {
+    toast.warning("请先选择一个有录像的时间点");
+    return;
+  }
+  void saveToSamba(start, saveDurationSec.value);
+}
+
+function saveSegmentToSamba(seg: PlaybackSegment): void {
+  const duration = Math.min(MAX_SAVE_CLIP_SEC, Math.max(MIN_SAVE_CLIP_SEC, seg.endTime - seg.startTime));
+  void saveToSamba(seg.startTime, duration);
+}
+
+/* ------------------------------------------------------------------ */
 /* Load records index                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1104,6 +1285,7 @@ onMounted(() => {
   document.addEventListener("fullscreenchange", syncFullscreenState);
   document.addEventListener("webkitfullscreenchange", syncFullscreenState);
   void initWebdavStatus();
+  void initSambaStatus();
   void loadRecords();
 });
 
@@ -1403,24 +1585,33 @@ onBeforeUnmount(() => {
                 aria-label="保存时长"
               />
             </div>
-            <div class="save-box__actions">
+            <div class="save-box__actions save-box__actions--3">
               <button
                 class="btn btn--primary"
                 type="button"
-                :disabled="saving || webdavSaving || (!saveStartTime && daySegments.length === 0)"
+                :disabled="saving || webdavSaving || sambaSaving || (!saveStartTime && daySegments.length === 0)"
                 @click="saveCurrentSelection"
               >
-                <Icon name="download" :size="16" />
-                <span>{{ saving ? "正在准备…" : "下载到本地" }}</span>
+                <Icon name="download" :size="15" />
+                <span>{{ saving ? "准备中…" : "下载本地" }}</span>
               </button>
               <button
                 class="btn btn--ghost"
                 type="button"
-                :disabled="webdavSaving || saving || (!saveStartTime && daySegments.length === 0)"
+                :disabled="webdavSaving || sambaSaving || saving || (!saveStartTime && daySegments.length === 0)"
                 @click="saveCurrentToWebdav"
               >
-                <Icon name="cloud" :size="16" />
-                <span>{{ webdavSaving ? "正在上传…" : "保存到 WebDAV" }}</span>
+                <Icon name="cloud" :size="15" />
+                <span>{{ webdavSaving ? "上传中…" : "WebDAV" }}</span>
+              </button>
+              <button
+                class="btn btn--ghost"
+                type="button"
+                :disabled="sambaSaving || webdavSaving || saving || (!saveStartTime && daySegments.length === 0)"
+                @click="saveCurrentToSamba"
+              >
+                <Icon name="server" :size="15" />
+                <span>{{ sambaSaving ? "上传中…" : "Samba" }}</span>
               </button>
             </div>
 
@@ -1475,7 +1666,68 @@ onBeforeUnmount(() => {
               </div>
 
               <p v-if="webdavLastSaved" class="webdav-cfg__saved mono">
-                已保存：{{ webdavLastSaved }}
+                WebDAV 已保存：{{ webdavLastSaved }}
+              </p>
+            </div>
+
+            <div class="webdav-cfg">
+              <button
+                class="webdav-cfg__toggle"
+                type="button"
+                @click="sambaSettingsOpen = !sambaSettingsOpen"
+              >
+                <span>{{ sambaSettingsOpen ? "收起 Samba 设置" : "配置 Samba 共享" }}</span>
+                <span v-if="sambaUseServer && sambaServerConfigured" class="badge badge--sm badge--success">已用网关预设</span>
+                <span v-else-if="sambaShare.trim()" class="badge badge--sm badge--accent">已配置</span>
+              </button>
+
+              <div v-if="sambaSettingsOpen" class="webdav-cfg__form">
+                <label v-if="sambaServerConfigured" class="webdav-cfg__check">
+                  <input v-model="sambaUseServer" type="checkbox" />
+                  <span>使用网关环境变量预设的 Samba</span>
+                </label>
+                <template v-if="!sambaUseServer || !sambaServerConfigured">
+                  <input
+                    v-model="sambaShare"
+                    class="webdav-cfg__input"
+                    type="text"
+                    placeholder="共享路径（如 //192.168.1.10/baby 或 //192.168.1.10/share/子目录）"
+                  />
+                  <div class="webdav-cfg__grid">
+                    <input v-model="sambaUser" class="webdav-cfg__input" type="text" placeholder="用户名（访客留空）" />
+                    <input v-model="sambaPass" class="webdav-cfg__input" type="password" placeholder="密码（仅当前会话）" />
+                  </div>
+                  <input
+                    v-model="sambaDomain"
+                    class="webdav-cfg__input"
+                    type="text"
+                    placeholder="工作组 / 域（可选，如 WORKGROUP）"
+                  />
+                </template>
+                <input
+                  v-model="sambaBasePath"
+                  class="webdav-cfg__input"
+                  type="text"
+                  placeholder="保存子目录（默认 /hmbb-playback）"
+                />
+                <div class="webdav-cfg__foot">
+                  <label class="webdav-cfg__check">
+                    <input v-model="sambaRemember" type="checkbox" />
+                    <span>记住地址与用户名</span>
+                  </label>
+                  <button
+                    class="btn btn--ghost btn--xs"
+                    type="button"
+                    :disabled="sambaTesting"
+                    @click="runSambaTest"
+                  >
+                    {{ sambaTesting ? "测试中…" : "测试连接" }}
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="sambaLastSaved" class="webdav-cfg__saved mono">
+                Samba 已保存：{{ sambaLastSaved }}
               </p>
             </div>
 
@@ -1529,31 +1781,40 @@ onBeforeUnmount(() => {
               />
             </div>
 
-            <div v-if="selectedSegmentStarts.length > 0 || batchActive" class="batch-actions">
+            <div v-if="selectedSegmentStarts.length > 0 || batchActive" class="batch-actions batch-actions--3">
               <template v-if="!batchActive">
                 <button
                   class="btn btn--primary btn--sm"
                   type="button"
-                  :disabled="saving || webdavSaving"
+                  :disabled="saving || webdavSaving || sambaSaving"
                   @click="startBatchSave('webdav')"
                 >
                   <Icon name="cloud" :size="14" />
-                  <span>批量传 WebDAV ({{ selectedSegmentStarts.length }})</span>
+                  <span>WebDAV ({{ selectedSegmentStarts.length }})</span>
                 </button>
                 <button
                   class="btn btn--ghost btn--sm"
                   type="button"
-                  :disabled="saving || webdavSaving"
+                  :disabled="saving || webdavSaving || sambaSaving"
+                  @click="startBatchSave('samba')"
+                >
+                  <Icon name="server" :size="14" />
+                  <span>Samba ({{ selectedSegmentStarts.length }})</span>
+                </button>
+                <button
+                  class="btn btn--ghost btn--sm"
+                  type="button"
+                  :disabled="saving || webdavSaving || sambaSaving"
                   @click="startBatchSave('local')"
                 >
                   <Icon name="download" :size="14" />
-                  <span>批量下载 ({{ selectedSegmentStarts.length }})</span>
+                  <span>本地 ({{ selectedSegmentStarts.length }})</span>
                 </button>
               </template>
               <div v-else class="batch-progress">
                 <div class="batch-progress__row">
                   <span>
-                    {{ batchMode === "webdav" ? "正在批量上传" : "正在批量下载" }}
+                    {{ batchMode === "local" ? "正在批量下载" : batchMode === "samba" ? "正在传 Samba" : "正在传 WebDAV" }}
                     {{ batchDone + batchFailed }}/{{ batchTotal }}
                     <template v-if="batchCurrentLabel"> · {{ batchCurrentLabel }}</template>
                   </span>
@@ -1607,10 +1868,20 @@ onBeforeUnmount(() => {
                   type="button"
                   title="保存该片段到 WebDAV"
                   aria-label="保存该片段到 WebDAV"
-                  :disabled="webdavSaving || saving || batchActive"
+                  :disabled="webdavSaving || sambaSaving || saving || batchActive"
                   @click="saveSegmentToWebdav(seg)"
                 >
                   <Icon name="cloud" :size="15" />
+                </button>
+                <button
+                  class="icon-btn icon-btn--xs"
+                  type="button"
+                  title="保存该片段到 Samba"
+                  aria-label="保存该片段到 Samba"
+                  :disabled="sambaSaving || webdavSaving || saving || batchActive"
+                  @click="saveSegmentToSamba(seg)"
+                >
+                  <Icon name="server" :size="15" />
                 </button>
               </div>
             </div>
@@ -1976,8 +2247,15 @@ onBeforeUnmount(() => {
 
 .save-box__actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
   gap: 8px;
+}
+
+.save-box__actions--3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.batch-actions--3 {
+  grid-template-columns: repeat(3, 1fr);
 }
 
 .webdav-cfg {

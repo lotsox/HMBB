@@ -17,6 +17,7 @@ import {
   DEFAULT_RELAY_ORIGIN,
 } from "./media.js";
 import { registerRoutes } from "./routes.js";
+import type { SambaEnvDefaults, SambaRunner } from "./samba.js";
 import { SessionStore } from "./session.js";
 import {
   defaultStateDir,
@@ -43,6 +44,9 @@ export interface BuildAppDeps {
   logger?: boolean;
   /** Optional WebDAV env defaults (injected in tests). */
   webdavEnv?: WebdavEnvDefaults;
+  /** Optional Samba env defaults and subprocess runner (injected in tests). */
+  sambaEnv?: SambaEnvDefaults;
+  sambaRunner?: SambaRunner;
   /** Optional directory for persisting `uniqueDevice` and active sessions across restarts. */
   stateDir?: string;
 }
@@ -102,7 +106,16 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
     flushSessions();
   });
 
-  registerRoutes(app, { sessions, upstream, relayOrigin, fetchFn, nowFn, webdavEnv: deps.webdavEnv });
+  registerRoutes(app, {
+    sessions,
+    upstream,
+    relayOrigin,
+    fetchFn,
+    nowFn,
+    webdavEnv: deps.webdavEnv,
+    sambaEnv: deps.sambaEnv,
+    sambaRunner: deps.sambaRunner,
+  });
 
   app.setErrorHandler((error, request, reply) => {
     request.log.error(error);

@@ -1828,4 +1828,138 @@ describe("SD-card playback & clip download", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it("tests Samba connectivity, enforces serverConfig credential isolation, and uploads atomically via tmp+rename", async () => {
+    const { world, fetchFn } = createWorld();
+    const sambaCalls: Array<{ service: string; port: number; username: string; password: string; command: string; bytes: Buffer }> = [];
+    let nextSmbResult: { code: number | null; stdout: string; stderr: string } = { code: 0, stdout: "", stderr: "" };
+
+    const app = await buildApp({
+      fetchFn,
+      relayOrigin: "http://127.0.0.1:8788",
+      sambaEnv: {
+        share: "//192.168.1.99/env-share",
+        username: "env-user",
+        password: "env-secret-password",
+        domain: "WORKGROUP",
+        basePath: "/env-cam",
+        port: 445,
+      },
+      sambaRunner: async opts => {
+        let buf = Buffer.alloc(0);
+        if (opts.stdinStream) {
+          const chunks: Buffer[] = [];
+          for await (const c of opts.stdinStream) chunks.push(Buffer.from(c));
+          buf = Buffer.concat(chunks);
+        }
+        sambaCalls.push({
+          service: opts.service,
+          port: opts.port,
+          username: opts.username,
+          password: opts.password,
+          command: opts.command,
+          bytes: buf,
+        });
+        return nextSmbResult;
+      },
+    });
+    try {
+      const loginRes = await app.inject({
+        method: "POST",
+        url: "/api/auth/login",
+        payload: { phone: PHONE, pwd: PASSWORD },
+      });
+      const cookie = (loginRes.headers["set-cookie"] as string).split(";")[0]!;
+
+      const statusRes = await app.inject({ method: "GET", url: "/api/samba/status", headers: { cookie } });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json()).toEqual({ ok: true, serverConfigured: true, basePath: "/env-cam" });
+
+      // Invalid share syntax -> 400
+      const badShare = await app.inject({
+        method: "POST",
+        url: "/api/samba/test",
+        headers: { cookie },
+        payload: { share: "//192.168.1.10/baby/../escape" },
+      });
+      expect(badShare.statusCode).toBe(400);
+
+      // Share path with embedded subdirectory (e.g. //host/share/小宝宝) -> 200
+      const subShareTest = await app.inject({
+        method: "POST",
+        url: "/api/samba/test",
+        headers: { cookie },
+        payload: { share: "//10.16.166.253/59223399/小宝宝", basePath: "/hmbb-playback" },
+      });
+      expect(subShareTest.statusCode).toBe(200);
+      expect(sambaCalls.at(-1)?.service).toBe("//10.16.166.253/59223399");
+
+      // Auth failure -> 401
+      nextSmbResult = { code: 1, stdout: "", stderr: "session setup failed: NT_STATUS_LOGON_FAILURE" };
+      const badAuth = await app.inject({
+        method: "POST",
+        url: "/api/samba/test",
+        headers: { cookie },
+        payload: { share: "//192.168.1.10/baby", username: "u", password: "wrong" },
+      });
+      expect(badAuth.statusCode).toBe(401);
+
+      // useServerConfig=true MUST ignore caller-supplied share & credentials
+      nextSmbResult = { code: 0, stdout: "", stderr: "" };
+      const serverTest = await app.inject({
+        method: "POST",
+        url: "/api/samba/test",
+        headers: { cookie },
+        payload: { share: "//evil.attacker.local/leak", username: "x", useServerConfig: true },
+      });
+      expect(serverTest.statusCode).toBe(200);
+      expect(sambaCalls.at(-1)?.service).toBe("//192.168.1.99/env-share");
+      expect(sambaCalls.at(-1)?.username).toBe("env-user");
+
+      // Atomic upload: mkdir/cd/ls -> put - ".hmbb-tmp-*.flv" -> rename ... -f
+      const fullFlv = buildSyntheticFlv([
+        { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+        { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+        { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+        { type: 9, tsMs: 11_500, payload: Buffer.from("v10-cut") },
+      ]);
+      const expectedCut = buildSyntheticFlv([
+        { type: 18, tsMs: 0, payload: Buffer.from("meta") },
+        { type: 9, tsMs: 1_000, payload: Buffer.from("v0") },
+        { type: 9, tsMs: 5_000, payload: Buffer.from("v4") },
+      ]);
+      world.relayLive = () =>
+        new Response(new Uint8Array(fullFlv), {
+          status: 200,
+          headers: { "content-type": "video/x-flv" },
+        });
+
+      const beforeCount = sambaCalls.length;
+      const saveRes = await app.inject({
+        method: "POST",
+        url: "/api/devices/DEV-TENCENT/playback/save-samba",
+        headers: { cookie },
+        payload: {
+          startTime: 1700000000,
+          duration: 10,
+          samba: { share: "smb://192.168.1.20:1445/baby", username: "bob", password: "pw", basePath: "/cam" },
+        },
+      });
+      expect(saveRes.statusCode).toBe(200);
+      const saveBody = saveRes.json();
+      expect(saveBody.ok).toBe(true);
+      expect(saveBody.bytes).toBe(expectedCut.length);
+      expect(saveBody.remotePath).toMatch(/^\/cam\/.+\/\d{4}-\d{2}-\d{2}\/hmbb-\d{8}-\d{6}-10s\.flv$/);
+
+      const uploadCalls = sambaCalls.slice(beforeCount);
+      expect(uploadCalls).toHaveLength(3);
+      expect(uploadCalls[0]!.port).toBe(1445);
+      expect(uploadCalls[0]!.command).toContain("mkdir");
+      expect(uploadCalls[1]!.command).toMatch(/put - "\.hmbb-tmp-[0-9a-f]+\.flv"$/);
+      expect(uploadCalls[1]!.bytes.equals(expectedCut)).toBe(true);
+      expect(uploadCalls[2]!.command).toMatch(/rename "\.hmbb-tmp-[0-9a-f]+\.flv" "hmbb-\d{8}-\d{6}-10s\.flv" -f$/);
+    } finally {
+      await app.close();
+    }
+  });
 });

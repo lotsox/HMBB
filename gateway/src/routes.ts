@@ -43,6 +43,18 @@ import {
   testWebdavConnection,
   uploadFlvStreamToWebdav,
 } from "./webdav.js";
+import {
+  type SambaConfigInput,
+  type SambaEnvDefaults,
+  SambaError,
+  type SambaRunner,
+  readSambaEnvDefaults,
+  resolveSambaConfig,
+  runSmbclient,
+  sanitizeSambaSegment,
+  testSambaConnection,
+  uploadFlvStreamToSamba,
+} from "./samba.js";
 
 /** Playback grants are valid for one minute; the client re-requests before expiry. */
 export const PLAYBACK_GRANT_TTL_MS = 60_000;
@@ -55,6 +67,8 @@ export interface RouteDependencies {
   fetchFn: typeof fetch;
   nowFn: () => number;
   webdavEnv?: WebdavEnvDefaults;
+  sambaEnv?: SambaEnvDefaults;
+  sambaRunner?: SambaRunner;
 }
 
 const UNAUTHORIZED = { ok: false as const, reason: "unauthorized" };
@@ -225,6 +239,8 @@ async function ensureDevicesLoaded(
 export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): void {
   const { sessions, upstream, relayOrigin, fetchFn, nowFn } = deps;
   const webdavEnv = deps.webdavEnv ?? readWebdavEnvDefaults();
+  const sambaEnv = deps.sambaEnv ?? readSambaEnvDefaults();
+  const sambaRunner = deps.sambaRunner ?? runSmbclient;
 
   /* ------------------------------------------------------------------ auth */
 
@@ -1268,6 +1284,299 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
         }
         const message = error instanceof Error ? error.message : "保存到 WebDAV 失败";
         return reply.code(502).send({ ok: false, reason: "webdav_error", message });
+      }
+    },
+  );
+
+  /* ---------------------------------------------------------------- samba */
+
+  function parseSambaInput(raw: unknown): SambaConfigInput | undefined {
+    if (!isRecord(raw)) return undefined;
+    return {
+      share: typeof raw.share === "string" ? raw.share : undefined,
+      username: typeof raw.username === "string" ? raw.username : undefined,
+      password: typeof raw.password === "string" ? raw.password : undefined,
+      domain: typeof raw.domain === "string" ? raw.domain : undefined,
+      basePath: typeof raw.basePath === "string" ? raw.basePath : undefined,
+      useServerConfig: typeof raw.useServerConfig === "boolean" ? raw.useServerConfig : undefined,
+    };
+  }
+
+  app.get("/api/samba/status", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+    return reply.code(200).send({
+      ok: true,
+      serverConfigured: sambaEnv.share.length > 0,
+      basePath: sambaEnv.basePath || "/hmbb-playback",
+    });
+  });
+
+  app.post("/api/samba/test", async (request, reply) => {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return reply;
+
+    const body = isRecord(request.body) ? request.body : undefined;
+    let config;
+    try {
+      config = resolveSambaConfig(parseSambaInput(body), sambaEnv);
+    } catch (error) {
+      if (error instanceof SambaError) {
+        return reply.code(error.status ?? 400).send({
+          ok: false,
+          reason: "samba_invalid",
+          message: error.message,
+        });
+      }
+      throw error;
+    }
+
+    try {
+      await testSambaConnection(config, sambaRunner);
+      return reply.code(200).send({ ok: true, message: "Samba 连接成功" });
+    } catch (error) {
+      const status = error instanceof SambaError ? (error.status ?? 502) : 502;
+      const message = error instanceof Error ? error.message : "Samba 连接测试失败";
+      return reply.code(status).send({ ok: false, reason: "samba_error", message });
+    }
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/api/devices/:id/playback/save-samba",
+    async (request, reply) => {
+      const session = requireSession(request, reply, sessions);
+      if (!session) return reply;
+
+      if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return reply;
+
+      const device = deviceOrForbidden(session, request.params.id, reply);
+      if (!device) return reply;
+
+      if (device.protocol === "tutk") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "旧版 TUTK 设备暂不支持网页回放保存",
+        });
+      }
+      if (!device.online) {
+        return reply.code(409).send({ ok: false, reason: "offline", message: "设备当前离线" });
+      }
+      if (device.p2pDeviceName.length === 0 || device.productId.length === 0) {
+        return reply.code(422).send({ ok: false, reason: "missing_fields", message: "设备缺少 P2P 参数" });
+      }
+      if (device.protocol !== "tencent") {
+        return reply.code(422).send({
+          ok: false,
+          reason: "protocol_unsupported",
+          message: "暂不支持该设备的回放协议",
+        });
+      }
+
+      const body = isRecord(request.body) ? request.body : undefined;
+      const startTime = parsePositiveInt(body?.startTime);
+      if (startTime === null) {
+        return reply.code(400).send({
+          ok: false,
+          reason: "invalid_start_time",
+          message: "无效的回放起始时间",
+        });
+      }
+
+      let durationSec = 60;
+      if (body?.duration !== undefined) {
+        const parsedDuration = parsePositiveInt(body.duration);
+        if (parsedDuration === null || parsedDuration < 10 || parsedDuration > 7200) {
+          return reply.code(400).send({
+            ok: false,
+            reason: "invalid_duration",
+            message: "保存时长须在 10 到 7200 秒（2 小时）之间",
+          });
+        }
+        durationSec = parsedDuration;
+      }
+
+      let sambaConfig;
+      try {
+        sambaConfig = resolveSambaConfig(parseSambaInput(body?.samba), sambaEnv);
+      } catch (error) {
+        if (error instanceof SambaError) {
+          return reply.code(error.status ?? 400).send({
+            ok: false,
+            reason: "samba_invalid",
+            message: error.message,
+          });
+        }
+        throw error;
+      }
+
+      let xp2pInfo: string | undefined;
+      try {
+        xp2pInfo = await upstream.getP2pInfo(session, device);
+      } catch (error) {
+        if (error instanceof SessionExpiredError) {
+          return handleSessionExpired(error, session, request, reply, sessions);
+        }
+        const message = error instanceof Error ? error.message : "获取 XP2P 票据失败";
+        return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+      }
+      if (session.isDestroyed) {
+        if (request.cookies?.[SID_COOKIE] === session.sid) {
+          reply.clearCookie(SID_COOKIE, { path: "/" });
+        }
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+      if (!xp2pInfo) {
+        return reply.code(422).send({
+          ok: false,
+          reason: "missing_fields",
+          message: "未获取到 XP2P 票据",
+        });
+      }
+
+      const grant: PlaybackGrant = {
+        deviceId: device.deviceId,
+        xp2pInfo,
+        productId: device.productId,
+        p2pDeviceName: device.p2pDeviceName,
+        quality: DEFAULT_LIVE_QUALITY,
+        mode: "playback",
+        startTime,
+        expiresAt: nowFn() + PLAYBACK_GRANT_TTL_MS,
+      };
+
+      const relayController = new AbortController();
+      const uploadController = new AbortController();
+      const unregisterRelay = session.registerStream(relayController);
+      const unregisterUpload = session.registerStream(uploadController);
+      if (relayController.signal.aborted || uploadController.signal.aborted) {
+        unregisterRelay();
+        unregisterUpload();
+        return reply.code(401).send({
+          ok: false,
+          reason: "session_expired",
+          message: "登录已过期，请重新登录",
+        });
+      }
+
+      const timeoutMs = Math.max(120_000, durationSec * 2_000 + 60_000);
+      let cleaned = false;
+      let intentionalStop = false;
+      let truncatedReason: "max_bytes" | "timeout" | null = null;
+      const wallClockTimer = setTimeout(() => {
+        truncatedReason = "timeout";
+        relayController.abort();
+        uploadController.abort();
+      }, timeoutMs);
+      const cleanup = (): void => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(wallClockTimer);
+        unregisterRelay();
+        unregisterUpload();
+      };
+      reply.raw.once("close", () => {
+        if (!reply.raw.writableEnded) {
+          relayController.abort();
+          uploadController.abort();
+        }
+        cleanup();
+      });
+
+      try {
+        const upstreamResponse = await fetchRelayPlayback(
+          fetchFn,
+          relayOrigin,
+          grant,
+          startTime,
+          relayController.signal,
+        );
+        const source = toNodeReadable(upstreamResponse);
+        const limiter = createFlvDurationLimiter({
+          durationSec,
+          onLimitReached: reason => {
+            if (reason === "max_bytes") truncatedReason = "max_bytes";
+            intentionalStop = true;
+            relayController.abort();
+            source.unpipe(limiter);
+            source.destroy();
+          },
+        });
+        source.on("error", err => {
+          if (intentionalStop) return;
+          limiter.destroy(err);
+        });
+        source.pipe(limiter);
+
+        const { dateStr, timeStr } = formatUtcOffsetParts(startTime, 8);
+        const baseSegments = sambaConfig.basePath
+          .split("/")
+          .filter(Boolean)
+          .map(s => sanitizeSambaSegment(s, "hmbb-playback"));
+        const deviceSegment = sanitizeSambaSegment(
+          device.deviceName || device.deviceId,
+          device.deviceId,
+        );
+        const dirSegments = [...baseSegments, deviceSegment, dateStr];
+        const filename = `hmbb-${dateStr.replaceAll("-", "")}-${timeStr}-${durationSec}s.flv`;
+
+        const result = await uploadFlvStreamToSamba(
+          sambaConfig,
+          dirSegments,
+          filename,
+          limiter,
+          sambaRunner,
+          uploadController.signal,
+          timeoutMs,
+        );
+        cleanup();
+
+        if (truncatedReason === "max_bytes") {
+          return reply.code(502).send({
+            ok: false,
+            reason: "stream_truncated",
+            message: "视频体积超出单文件上限，建议缩短分片时长后重试",
+          });
+        }
+        if (result.bytes === 0) {
+          return reply.code(502).send({
+            ok: false,
+            reason: "empty_stream",
+            message: "未获取到有效回放视频数据，请确认该时间段存在录像",
+          });
+        }
+
+        return reply.code(200).send({
+          ok: true,
+          remotePath: result.remotePath,
+          bytes: result.bytes,
+          duration: durationSec,
+        });
+      } catch (error) {
+        cleanup();
+        if (uploadController.signal.aborted && !intentionalStop) {
+          return reply.code(499).send({ ok: false, reason: "client_closed" });
+        }
+        if (error instanceof SambaError) {
+          return reply.code(error.status ?? 502).send({
+            ok: false,
+            reason: "samba_error",
+            message: error.message,
+          });
+        }
+        if (error instanceof RelayError) {
+          return reply.code(502).send({
+            ok: false,
+            reason: "relay_unavailable",
+            message: error.message,
+          });
+        }
+        const message = error instanceof Error ? error.message : "保存到 Samba 失败";
+        return reply.code(502).send({ ok: false, reason: "samba_error", message });
       }
     },
   );

@@ -8,6 +8,9 @@ import type {
   LiveResponse,
   PlaybackRecordsResponse,
   PlaybackStreamResponse,
+  SambaConfigInput,
+  SambaSaveResponse,
+  SambaStatusResponse,
   SessionInfo,
   TrackMode,
   WebdavConfigInput,
@@ -90,11 +93,16 @@ async function request<T>(path: string, init: { method?: string; body?: string }
 
   const body = await readBody(res);
   if (!res.ok || body?.ok === false) {
-    // Only an expired/invalid session logs the user out. In particular `409 retry_required`
-    // is a recoverable flow signal and must never clear the session.
-    if (res.status === 401) unauthorizedHandler?.();
     const reason = typeof body?.reason === "string" && body.reason ? body.reason : `http_${res.status}`;
     const message = typeof body?.message === "string" && body.message ? body.message : undefined;
+    // Only an expired/invalid gateway session logs the user out. Remote storage auth errors
+    // (WebDAV/Samba 401) and `409 retry_required` must never clear the user's gateway session.
+    const isRemoteStorageError =
+      reason === "samba_error" ||
+      reason === "samba_invalid" ||
+      reason === "webdav_error" ||
+      reason === "webdav_invalid";
+    if (res.status === 401 && !isRemoteStorageError) unauthorizedHandler?.();
     throw new ApiError(res.status, reason, message);
   }
   return body as T;
@@ -182,6 +190,30 @@ const httpApi = {
     return request<WebdavSaveResponse>(`/devices/${id}/playback/save-webdav`, {
       method: "POST",
       body: JSON.stringify({ startTime: Math.floor(startTime), duration: Math.floor(duration), webdav }),
+    });
+  },
+
+  async sambaStatus(): Promise<SambaStatusResponse> {
+    return request<SambaStatusResponse>("/samba/status");
+  },
+
+  async testSamba(config: SambaConfigInput): Promise<{ ok: true; message?: string }> {
+    return request<{ ok: true; message?: string }>("/samba/test", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+  },
+
+  async savePlaybackToSamba(
+    deviceId: string,
+    startTime: number,
+    duration: number,
+    samba: SambaConfigInput,
+  ): Promise<SambaSaveResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<SambaSaveResponse>(`/devices/${id}/playback/save-samba`, {
+      method: "POST",
+      body: JSON.stringify({ startTime: Math.floor(startTime), duration: Math.floor(duration), samba }),
     });
   },
 };
@@ -408,6 +440,32 @@ export const mockApi = {
     };
   },
 
+  async sambaStatus(): Promise<SambaStatusResponse> {
+    await sleep(120);
+    return { ok: true, serverConfigured: false, basePath: "/hmbb-playback" };
+  },
+
+  async testSamba(_config: SambaConfigInput): Promise<{ ok: true; message?: string }> {
+    await jitter(250);
+    return { ok: true, message: "Samba 连接成功（演示模式）" };
+  },
+
+  async savePlaybackToSamba(
+    deviceId: string,
+    startTime: number,
+    duration: number,
+    samba: SambaConfigInput,
+  ): Promise<SambaSaveResponse> {
+    await jitter(500);
+    const base = (samba.basePath || "/hmbb-playback").replace(/\/+$/, "");
+    return {
+      ok: true,
+      remotePath: `${base}/${deviceId}/hmbb-${Math.floor(startTime)}-${duration}s.flv`,
+      bytes: 4_194_304,
+      duration,
+    };
+  },
+
   settings(deviceId: string): MockSettings {
     return { ...(mockSettings.get(deviceId) ?? defaultSettings()) };
   },
@@ -457,3 +515,19 @@ export const savePlaybackToWebdav = (
   IS_MOCK
     ? mockApi.savePlaybackToWebdav(deviceId, startTime, duration, webdav)
     : httpApi.savePlaybackToWebdav(deviceId, startTime, duration, webdav);
+
+export const getSambaStatus = (): Promise<SambaStatusResponse> =>
+  IS_MOCK ? mockApi.sambaStatus() : httpApi.sambaStatus();
+
+export const testSamba = (config: SambaConfigInput): Promise<{ ok: true; message?: string }> =>
+  IS_MOCK ? mockApi.testSamba(config) : httpApi.testSamba(config);
+
+export const savePlaybackToSamba = (
+  deviceId: string,
+  startTime: number,
+  duration: number,
+  samba: SambaConfigInput,
+): Promise<SambaSaveResponse> =>
+  IS_MOCK
+    ? mockApi.savePlaybackToSamba(deviceId, startTime, duration, samba)
+    : httpApi.savePlaybackToSamba(deviceId, startTime, duration, samba);

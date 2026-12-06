@@ -95,6 +95,28 @@ export interface WebdavSaveResponse {
   duration: number;
 }
 
+export interface SambaConfigInput {
+  share?: string;
+  username?: string;
+  password?: string;
+  domain?: string;
+  basePath?: string;
+  useServerConfig?: boolean;
+}
+
+export interface SambaStatusResponse {
+  ok: true;
+  serverConfigured: boolean;
+  basePath: string;
+}
+
+export interface SambaSaveResponse {
+  ok: true;
+  remotePath: string;
+  bytes: number;
+  duration: number;
+}
+
 export interface LiveTencentResponse {
   ok: true;
   mode: "tencent";
