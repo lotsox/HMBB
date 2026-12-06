@@ -117,6 +117,48 @@ export interface SambaSaveResponse {
   duration: number;
 }
 
+/* ------------------------------------------------------------------ */
+/* Cloud records & auto-generated moments                               */
+/* ------------------------------------------------------------------ */
+
+export type CloudMediaKind = "image" | "video";
+
+export interface CloudEventItem {
+  id: string;
+  mediaId: string;
+  deviceId: string;
+  eventTime: string;
+  eventType: string;
+  kind: CloudMediaKind;
+  filename: string;
+}
+
+export interface CloudMomentItem {
+  id: string;
+  mediaId: string;
+  thumbMediaId?: string;
+  deviceId: string;
+  eventTime: string;
+  createTime: string;
+  kind: CloudMediaKind;
+  filename: string;
+}
+
+export interface CloudListResponse<T> {
+  ok: true;
+  items: T[];
+  total: number;
+  pageNum: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
+export interface CloudSaveResponse {
+  ok: true;
+  remotePath: string;
+  bytes: number;
+}
+
 export interface LiveTencentResponse {
   ok: true;
   mode: "tencent";

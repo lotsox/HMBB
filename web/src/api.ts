@@ -1,6 +1,11 @@
 import type {
   CameraCommand,
   CaptchaValidatePayload,
+  CloudEventItem,
+  CloudListResponse,
+  CloudMediaKind,
+  CloudMomentItem,
+  CloudSaveResponse,
   CommandOkResponse,
   CryLevel,
   DeviceItem,
@@ -22,6 +27,34 @@ import type {
 export const IS_MOCK = import.meta.env?.VITE_MOCK === "1";
 
 const API_BASE = "/api";
+
+/* ------------------------------------------------------------------ */
+/* Cloud query helpers                                                  */
+/* ------------------------------------------------------------------ */
+
+/** Query options shared by the cloud list endpoints; empty values are never sent. */
+export interface CloudListOptions {
+  findDate?: string;
+  pageNum?: number;
+  pageSize?: number;
+  /** Opaque upstream filter for moments (image/video); passed through unchanged. */
+  dataType?: number;
+}
+
+function cloudQuery(opts: CloudListOptions): string {
+  const params = new URLSearchParams();
+  if (opts.findDate) params.set("findDate", opts.findDate);
+  if (opts.pageNum !== undefined) params.set("pageNum", String(Math.floor(opts.pageNum)));
+  if (opts.pageSize !== undefined) params.set("pageSize", String(Math.floor(opts.pageSize)));
+  if (opts.dataType !== undefined) params.set("dataType", String(opts.dataType));
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
+/** Same-origin media path served by the gateway under the HttpOnly session cookie. */
+function cloudMediaPath(deviceId: string, mediaId: string, download: boolean): string {
+  return `/devices/${encodeURIComponent(deviceId)}/cloud/media/${encodeURIComponent(mediaId)}${download ? "?download=1" : ""}`;
+}
 
 /* ------------------------------------------------------------------ */
 /* Errors                                                               */
@@ -216,6 +249,79 @@ const httpApi = {
       body: JSON.stringify({ startTime: Math.floor(startTime), duration: Math.floor(duration), samba }),
     });
   },
+
+  /* ---------- cloud records & moments ---------- */
+
+  async getCloudEvents(deviceId: string, opts: CloudListOptions = {}): Promise<CloudListResponse<CloudEventItem>> {
+    const id = encodeURIComponent(deviceId);
+    return request<CloudListResponse<CloudEventItem>>(
+      `/devices/${id}/cloud/events${cloudQuery(opts)}`,
+    );
+  },
+
+  async getCloudMoments(
+    deviceId: string,
+    opts: CloudListOptions = {},
+  ): Promise<CloudListResponse<CloudMomentItem>> {
+    const id = encodeURIComponent(deviceId);
+    return request<CloudListResponse<CloudMomentItem>>(
+      `/devices/${id}/cloud/moments${cloudQuery(opts)}`,
+    );
+  },
+
+  getCloudMediaUrl(deviceId: string, mediaId: string, download = false): string {
+    return `${API_BASE}${cloudMediaPath(deviceId, mediaId, download)}`;
+  },
+
+  /**
+   * Checks that the gateway will currently serve `mediaId` without downloading it: the body is
+   * cancelled as soon as the status line arrives. Rejects with `ApiError(404, "media_expired")`
+   * for cloud files that were cleaned up upstream, so the UI can ask for a list refresh instead
+   * of binding a dead URL to `<img>` / `<video>`.
+   */
+  async checkCloudMedia(deviceId: string, mediaId: string): Promise<void> {
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}${cloudMediaPath(deviceId, mediaId, false)}`, {
+        credentials: "same-origin",
+      });
+    } catch {
+      throw new ApiError(0, "network_error", "无法连接本地网关（127.0.0.1:19000），请确认网关服务已启动");
+    }
+    if (res.ok) {
+      void res.body?.cancel().catch(() => undefined);
+      return;
+    }
+    const body = await readBody(res);
+    const reason = typeof body?.reason === "string" && body.reason ? body.reason : `http_${res.status}`;
+    const message = typeof body?.message === "string" && body.message ? body.message : undefined;
+    if (res.status === 401) unauthorizedHandler?.();
+    throw new ApiError(res.status, reason, message);
+  },
+
+  async saveCloudToWebdav(
+    deviceId: string,
+    mediaId: string,
+    webdav?: WebdavConfigInput,
+  ): Promise<CloudSaveResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<CloudSaveResponse>(`/devices/${id}/cloud/save-webdav`, {
+      method: "POST",
+      body: JSON.stringify({ mediaId, webdav }),
+    });
+  },
+
+  async saveCloudToSamba(
+    deviceId: string,
+    mediaId: string,
+    samba?: SambaConfigInput,
+  ): Promise<CloudSaveResponse> {
+    const id = encodeURIComponent(deviceId);
+    return request<CloudSaveResponse>(`/devices/${id}/cloud/save-samba`, {
+      method: "POST",
+      body: JSON.stringify({ mediaId, samba }),
+    });
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -279,6 +385,146 @@ function findMockDevice(deviceId: string): DeviceItem {
   const device = MOCK_DEVICES.find(d => d.deviceId === deviceId);
   if (!device) throw new ApiError(404, "not_found", "未找到该设备");
   return device;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mock cloud records (recent days + a fully elapsed June)              */
+/* ------------------------------------------------------------------ */
+
+const pad2 = (n: number): string => String(n).padStart(2, "0");
+
+function formatMockDateTime(d: Date): string {
+  return (
+    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+    `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+  );
+}
+
+/** `daysAgo` back from today at `hh:mm:ss` local time. */
+function mockCloudDate(daysAgo: number, hh: number, mm: number, ss = 0): string {
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
+  d.setHours(hh, mm, ss, 0);
+  return formatMockDateTime(d);
+}
+
+/** The most recent June that has fully elapsed, so "jump to June" always has demo data. */
+function lastJuneYear(): number {
+  const now = new Date();
+  return now.getMonth() >= 6 ? now.getFullYear() : now.getFullYear() - 1;
+}
+
+interface MockCloudSpec {
+  time: string;
+  kind: CloudMediaKind;
+  eventType: string;
+  /** Purged upstream: the media endpoint answers `404 media_expired`. */
+  expired?: boolean;
+}
+
+function mockCloudSpecs(): MockCloudSpec[] {
+  const june = lastJuneYear();
+  return [
+    { time: mockCloudDate(0, 9, 12, 40), kind: "image", eventType: "cry" },
+    { time: mockCloudDate(0, 6, 48, 5), kind: "video", eventType: "baby_appears" },
+    { time: mockCloudDate(1, 14, 30, 18), kind: "image", eventType: "baby_off_bed" },
+    { time: mockCloudDate(2, 22, 5, 59), kind: "image", eventType: "deep_sleep" },
+    { time: mockCloudDate(4, 11, 20, 3), kind: "video", eventType: "cry" },
+    { time: mockCloudDate(6, 8, 2, 31), kind: "image", eventType: "quiltoff" },
+    { time: `${june}-06-28 15:42:10`, kind: "video", eventType: "babyawaken" },
+    { time: `${june}-06-25 10:08:44`, kind: "image", eventType: "baby_appears" },
+    { time: `${june}-06-21 19:31:27`, kind: "image", eventType: "light_sleep" },
+    { time: `${june}-06-18 07:55:02`, kind: "video", eventType: "cry" },
+    { time: `${june}-06-15 13:20:36`, kind: "image", eventType: "baby_off_bed" },
+    { time: `${june}-06-12 16:46:19`, kind: "image", eventType: "fever" },
+    { time: `${june}-06-09 20:14:50`, kind: "video", eventType: "sleep_tracking" },
+    { time: `${june}-06-05 09:03:11`, kind: "image", eventType: "spitup" },
+    { time: `${june}-06-01 11:59:58`, kind: "image", eventType: "baby_appears", expired: true },
+  ];
+}
+
+interface MockCloudDataset {
+  moments: CloudMomentItem[];
+  events: CloudEventItem[];
+  expiredMediaIds: Set<string>;
+}
+
+const mockCloudDatasets = new Map<string, MockCloudDataset>();
+
+function mockCloudDataset(deviceId: string): MockCloudDataset {
+  const cached = mockCloudDatasets.get(deviceId);
+  if (cached) return cached;
+
+  const expiredMediaIds = new Set<string>();
+  const filenameOf = (spec: MockCloudSpec, idx: number): string => {
+    const stamp = spec.time.slice(0, 19).replace(/[-: ]/g, "");
+    const ext = spec.kind === "video" ? "mp4" : "jpg";
+    return `${stamp}-${spec.kind === "video" ? "moment" : "snapshot"}-${idx}.${ext}`;
+  };
+  const moments: CloudMomentItem[] = mockCloudSpecs().map((spec, idx) => {
+    const mediaId = `moment-${deviceId}-${idx}`;
+    if (spec.expired) expiredMediaIds.add(mediaId);
+    return {
+      id: mediaId,
+      mediaId,
+      thumbMediaId: spec.kind === "video" ? `${mediaId}-thumb` : undefined,
+      deviceId,
+      eventTime: spec.time,
+      createTime: spec.time,
+      kind: spec.kind,
+      filename: filenameOf(spec, idx),
+    };
+  });
+  const events: CloudEventItem[] = mockCloudSpecs().map((spec, idx) => {
+    const mediaId = `event-${deviceId}-${idx}`;
+    if (spec.expired) expiredMediaIds.add(mediaId);
+    return {
+      id: mediaId,
+      mediaId,
+      deviceId,
+      eventTime: spec.time,
+      eventType: spec.eventType,
+      kind: spec.kind,
+      filename: filenameOf(spec, idx),
+    };
+  });
+
+  const dataset: MockCloudDataset = { moments, events, expiredMediaIds };
+  mockCloudDatasets.set(deviceId, dataset);
+  return dataset;
+}
+
+function paginateMockCloud<T>(
+  items: T[],
+  opts: CloudListOptions,
+  matches?: (item: T) => boolean,
+): CloudListResponse<T> {
+  const pageNum = Math.max(1, Math.floor(opts.pageNum ?? 1));
+  const pageSize = Math.min(100, Math.max(1, Math.floor(opts.pageSize ?? 20)));
+  const filtered = matches ? items.filter(matches) : items;
+  const start = (pageNum - 1) * pageSize;
+  const page = filtered.slice(start, start + pageSize);
+  return {
+    ok: true,
+    items: page,
+    total: filtered.length,
+    pageNum,
+    pageSize,
+    hasMore: start + page.length < filtered.length,
+  };
+}
+
+function mockCloudSave(deviceId: string, mediaId: string, basePath: string): CloudSaveResponse {
+  const dataset = mockCloudDataset(deviceId);
+  const item = [...dataset.moments, ...dataset.events].find(entry => entry.mediaId === mediaId);
+  if (!item || dataset.expiredMediaIds.has(mediaId)) {
+    throw new ApiError(404, "media_expired", "云端文件已过期");
+  }
+  return {
+    ok: true,
+    remotePath: `${basePath}/${deviceId}/${item.filename}`,
+    bytes: item.kind === "video" ? 8_388_608 : 412_316,
+  };
 }
 
 export const mockApi = {
@@ -466,6 +712,64 @@ export const mockApi = {
     };
   },
 
+  /* ---------- cloud records & moments (demo data incl. a past June) ---------- */
+
+  async getCloudEvents(deviceId: string, opts: CloudListOptions = {}): Promise<CloudListResponse<CloudEventItem>> {
+    await jitter(400);
+    const device = findMockDevice(deviceId);
+    const findDate = opts.findDate?.trim();
+    return paginateMockCloud(
+      mockCloudDataset(device.deviceId).events,
+      opts,
+      findDate ? item => item.eventTime.startsWith(findDate) : undefined,
+    );
+  },
+
+  async getCloudMoments(
+    deviceId: string,
+    opts: CloudListOptions = {},
+  ): Promise<CloudListResponse<CloudMomentItem>> {
+    await jitter(400);
+    const device = findMockDevice(deviceId);
+    // Demo assumption for the opaque upstream filter: 1 = snapshots, 2 = videos.
+    const kindFilter = opts.dataType === 1 ? "image" : opts.dataType === 2 ? "video" : undefined;
+    return paginateMockCloud(
+      mockCloudDataset(device.deviceId).moments,
+      opts,
+      kindFilter ? item => item.kind === kindFilter : undefined,
+    );
+  },
+
+  getCloudMediaUrl(deviceId: string, mediaId: string, download = false): string {
+    return `${API_BASE}${cloudMediaPath(deviceId, mediaId, download)}`;
+  },
+
+  async checkCloudMedia(deviceId: string, mediaId: string): Promise<void> {
+    await sleep(160);
+    const device = findMockDevice(deviceId);
+    if (mockCloudDataset(device.deviceId).expiredMediaIds.has(mediaId)) {
+      throw new ApiError(404, "media_expired", "云端文件已过期");
+    }
+  },
+
+  async saveCloudToWebdav(
+    deviceId: string,
+    mediaId: string,
+    webdav?: WebdavConfigInput,
+  ): Promise<CloudSaveResponse> {
+    await jitter(500);
+    return mockCloudSave(deviceId, mediaId, (webdav?.basePath || "/hmbb-cloud").replace(/\/+$/, ""));
+  },
+
+  async saveCloudToSamba(
+    deviceId: string,
+    mediaId: string,
+    samba?: SambaConfigInput,
+  ): Promise<CloudSaveResponse> {
+    await jitter(500);
+    return mockCloudSave(deviceId, mediaId, (samba?.basePath || "/hmbb-cloud").replace(/\/+$/, ""));
+  },
+
   settings(deviceId: string): MockSettings {
     return { ...(mockSettings.get(deviceId) ?? defaultSettings()) };
   },
@@ -531,3 +835,40 @@ export const savePlaybackToSamba = (
   IS_MOCK
     ? mockApi.savePlaybackToSamba(deviceId, startTime, duration, samba)
     : httpApi.savePlaybackToSamba(deviceId, startTime, duration, samba);
+
+export const getCloudEvents = (
+  deviceId: string,
+  opts?: CloudListOptions,
+): Promise<CloudListResponse<CloudEventItem>> =>
+  IS_MOCK ? mockApi.getCloudEvents(deviceId, opts) : httpApi.getCloudEvents(deviceId, opts);
+
+export const getCloudMoments = (
+  deviceId: string,
+  opts?: CloudListOptions,
+): Promise<CloudListResponse<CloudMomentItem>> =>
+  IS_MOCK ? mockApi.getCloudMoments(deviceId, opts) : httpApi.getCloudMoments(deviceId, opts);
+
+export const getCloudMediaUrl = (deviceId: string, mediaId: string, download = false): string =>
+  IS_MOCK ? mockApi.getCloudMediaUrl(deviceId, mediaId, download) : httpApi.getCloudMediaUrl(deviceId, mediaId, download);
+
+/** Rejects with `ApiError(404, "media_expired")` when the cloud file has been purged upstream. */
+export const checkCloudMedia = (deviceId: string, mediaId: string): Promise<void> =>
+  IS_MOCK ? mockApi.checkCloudMedia(deviceId, mediaId) : httpApi.checkCloudMedia(deviceId, mediaId);
+
+export const saveCloudToWebdav = (
+  deviceId: string,
+  mediaId: string,
+  webdav?: WebdavConfigInput,
+): Promise<CloudSaveResponse> =>
+  IS_MOCK
+    ? mockApi.saveCloudToWebdav(deviceId, mediaId, webdav)
+    : httpApi.saveCloudToWebdav(deviceId, mediaId, webdav);
+
+export const saveCloudToSamba = (
+  deviceId: string,
+  mediaId: string,
+  samba?: SambaConfigInput,
+): Promise<CloudSaveResponse> =>
+  IS_MOCK
+    ? mockApi.saveCloudToSamba(deviceId, mediaId, samba)
+    : httpApi.saveCloudToSamba(deviceId, mediaId, samba);

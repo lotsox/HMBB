@@ -3,12 +3,18 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import mpegts from "mpegts.js";
 import {
   ApiError,
+  checkCloudMedia,
   describeError,
+  getCloudEvents,
+  getCloudMediaUrl,
+  getCloudMoments,
   getPlaybackRecords,
   getPlaybackStream,
   getSambaStatus,
   getWebdavStatus,
   IS_MOCK,
+  saveCloudToSamba,
+  saveCloudToWebdav,
   savePlaybackToSamba,
   savePlaybackToWebdav,
   sendCommand,
@@ -23,10 +29,15 @@ import { navigate, routes } from "../router";
 import { devicesState, findDevice, loadDevices } from "../store";
 import {
   PROTOCOL_LABEL,
+  type CloudEventItem,
+  type CloudMomentItem,
+  type CloudSaveResponse,
   type PlaybackEvent,
   type PlaybackSegment,
   type PlaybackSpeed,
+  type SambaConfigInput,
   type SegmentOption,
+  type WebdavConfigInput,
 } from "../types";
 import {
   isEventActiveAt,
@@ -1208,6 +1219,449 @@ function saveSegmentToSamba(seg: PlaybackSegment): void {
 }
 
 /* ------------------------------------------------------------------ */
+/* Page mode: SD-card playback vs. cloud records                        */
+/* ------------------------------------------------------------------ */
+
+type PageMode = "sd" | "cloud";
+
+const PAGE_MODE_OPTIONS: ReadonlyArray<SegmentOption<PageMode>> = [
+  { value: "sd", label: "SD 卡录像", icon: "history" },
+  { value: "cloud", label: "云端记录 / 抓拍与视频", icon: "cloud" },
+];
+
+const pageMode = ref<PageMode>("sd");
+
+/* ------------------------------------------------------------------ */
+/* Cloud records & auto-generated moments                               */
+/* ------------------------------------------------------------------ */
+
+type CloudTab = "moments" | "events";
+type CloudState = "idle" | "loading" | "ready" | "empty" | "error";
+type CloudSaveTarget = "local" | "webdav" | "samba";
+type CloudItem = CloudEventItem | CloudMomentItem;
+
+const CLOUD_TAB_OPTIONS: ReadonlyArray<SegmentOption<CloudTab>> = [
+  { value: "moments", label: "精彩抓拍与视频" },
+  { value: "events", label: "云端事件" },
+];
+const CLOUD_PAGE_SIZE = 24;
+/** Spacing between batch-triggered browser downloads so each anchor click registers separately. */
+const CLOUD_LOCAL_DOWNLOAD_SPACING_MS = 350;
+
+const cloudTab = ref<CloudTab>("moments");
+/** `YYYY-MM-DD` from the date picker; empty = all dates (newest first). */
+const cloudFindDate = ref("");
+const cloudState = ref<CloudState>("idle");
+const cloudError = ref("");
+const cloudItems = ref<CloudItem[]>([]);
+const cloudTotal = ref(0);
+const cloudPageNum = ref(1);
+const cloudHasMore = ref(false);
+const cloudLoadingMore = ref(false);
+
+const cloudSelectedIds = ref<string[]>([]);
+const cloudPreviewId = ref<string | null>(null);
+const cloudPreviewLoading = ref(false);
+const cloudPreviewError = ref<"" | "expired" | "failed">("");
+const cloudBrokenThumbs = ref<Record<string, boolean>>({});
+
+const cloudSavingId = ref<string | null>(null);
+const cloudSavingTarget = ref<CloudSaveTarget | null>(null);
+
+const cloudBatchActive = ref(false);
+const cloudBatchTarget = ref<CloudSaveTarget>("webdav");
+const cloudBatchTotal = ref(0);
+const cloudBatchDone = ref(0);
+const cloudBatchFailed = ref(0);
+const cloudBatchCurrentLabel = ref("");
+
+/** Monotonic tokens: any list / preview / batch started under an older token is discarded. */
+let cloudRequestSeq = 0;
+let cloudPreviewSeq = 0;
+let cloudBatchRunSeq = 0;
+
+const cloudBusy = computed(() => cloudSavingId.value !== null || cloudBatchActive.value);
+
+const cloudSelectedItems = computed<CloudItem[]>(() => {
+  const selected = new Set(cloudSelectedIds.value);
+  return cloudItems.value.filter(item => selected.has(item.id));
+});
+
+const cloudPreviewItem = computed<CloudItem | null>(
+  () => cloudItems.value.find(item => item.id === cloudPreviewId.value) ?? null,
+);
+const cloudPreviewUrl = computed(() =>
+  cloudPreviewItem.value ? getCloudMediaUrl(props.deviceId, cloudPreviewItem.value.mediaId) : "",
+);
+const cloudPreviewIsVideo = computed(() => cloudPreviewItem.value?.kind === "video");
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => window.setTimeout(resolve, ms));
+}
+
+function formatLocalDateTime(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+/** Cloud timestamps arrive as opaque strings (ISO, `YYYY-MM-DD HH:mm:ss` or epoch); format what we can. */
+function formatCloudTime(value: string): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "";
+  if (/^\d{10,13}$/.test(raw)) {
+    const n = Number(raw);
+    const d = new Date(raw.length === 10 ? n * 1000 : n);
+    if (!Number.isNaN(d.getTime())) return formatLocalDateTime(d);
+  }
+  const parsed = Date.parse(raw);
+  if (!Number.isNaN(parsed)) return formatLocalDateTime(new Date(parsed));
+  return raw.replace("T", " ").slice(0, 16);
+}
+
+/** Baby-status label for cloud events; kind label for auto-generated moments. */
+function cloudItemTitle(item: CloudItem): string {
+  if ("eventType" in item) {
+    return resolveBabyStatus({ eventType: item.eventType, details: "" }).label;
+  }
+  return item.kind === "video" ? "精彩视频" : "精彩抓拍";
+}
+
+function cloudItemTone(item: CloudItem): string {
+  if ("eventType" in item) {
+    return resolveBabyStatus({ eventType: item.eventType, details: "" }).tone;
+  }
+  return "info";
+}
+
+function cloudItemFilename(item: CloudItem): string {
+  return item.filename?.trim() || `hmbb-cloud-${item.mediaId}`;
+}
+
+/** Video moments carry a dedicated thumbnail handle; everything else previews the media itself. */
+function cloudShowThumb(item: CloudItem): boolean {
+  return item.kind === "image" || ("thumbMediaId" in item && Boolean(item.thumbMediaId));
+}
+
+function cloudThumbUrl(item: CloudItem): string {
+  const mediaId = ("thumbMediaId" in item && item.thumbMediaId) || item.mediaId;
+  return getCloudMediaUrl(props.deviceId, mediaId);
+}
+
+function isMediaExpiredError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404 && err.reason === "media_expired";
+}
+
+function markCloudThumbBroken(id: string): void {
+  if (cloudBrokenThumbs.value[id]) return;
+  cloudBrokenThumbs.value = { ...cloudBrokenThumbs.value, [id]: true };
+}
+
+/* ---------- list loading (stale-response guarded) ---------- */
+
+function resetCloudSelection(): void {
+  cloudPreviewSeq++;
+  cloudSelectedIds.value = [];
+  cloudPreviewId.value = null;
+  cloudPreviewLoading.value = false;
+  cloudPreviewError.value = "";
+}
+
+async function loadCloudList(reset = true): Promise<void> {
+  if (reset) {
+    // A reset invalidates everything in flight and drops the selection/preview with it.
+    cloudRequestSeq++;
+    resetCloudSelection();
+    cloudLoadingMore.value = false;
+    cloudItems.value = [];
+    cloudTotal.value = 0;
+    cloudPageNum.value = 1;
+    cloudHasMore.value = false;
+    cloudState.value = "loading";
+    cloudError.value = "";
+  } else if (cloudLoadingMore.value || cloudState.value !== "ready" || !cloudHasMore.value) {
+    return;
+  } else {
+    cloudLoadingMore.value = true;
+  }
+
+  // Snapshot every input: the response may only land if nothing changed while it was in flight.
+  const seq = cloudRequestSeq;
+  const deviceId = props.deviceId;
+  const tab = cloudTab.value;
+  const findDate = cloudFindDate.value.trim();
+  const pageNum = reset ? 1 : cloudPageNum.value + 1;
+
+  try {
+    const res =
+      tab === "moments"
+        ? await getCloudMoments(deviceId, { pageNum, pageSize: CLOUD_PAGE_SIZE })
+        : await getCloudEvents(deviceId, {
+            pageNum,
+            pageSize: CLOUD_PAGE_SIZE,
+            ...(findDate ? { findDate } : {}),
+          });
+    if (seq !== cloudRequestSeq) return;
+
+    const items = Array.isArray(res.items) ? res.items : [];
+    cloudItems.value = reset ? items : [...cloudItems.value, ...items];
+    cloudTotal.value = res.total;
+    cloudPageNum.value = typeof res.pageNum === "number" ? res.pageNum : pageNum;
+    cloudHasMore.value = res.hasMore;
+    cloudState.value = cloudItems.value.length > 0 ? "ready" : "empty";
+  } catch (err) {
+    if (seq !== cloudRequestSeq) return;
+    if (reset) {
+      cloudState.value = "error";
+      cloudError.value = err instanceof ApiError ? err.message : describeError(err);
+    } else {
+      toast.error(`加载更多失败：${err instanceof ApiError ? err.message : describeError(err)}`);
+    }
+  } finally {
+    if (seq === cloudRequestSeq) cloudLoadingMore.value = false;
+  }
+}
+
+/* ---------- multi-select ---------- */
+
+function isCloudSelected(id: string): boolean {
+  return cloudSelectedIds.value.includes(id);
+}
+
+function toggleCloudSelect(id: string): void {
+  if (cloudBatchActive.value) return;
+  cloudSelectedIds.value = isCloudSelected(id)
+    ? cloudSelectedIds.value.filter(s => s !== id)
+    : [...cloudSelectedIds.value, id];
+}
+
+function selectAllCloudItems(): void {
+  if (cloudBatchActive.value) return;
+  cloudSelectedIds.value = cloudItems.value.map(item => item.id);
+}
+
+function clearCloudSelection(): void {
+  if (cloudBatchActive.value) return;
+  cloudSelectedIds.value = [];
+}
+
+/* ---------- preview (authenticated via same-origin cookie) ---------- */
+
+async function previewCloudItem(item: CloudItem): Promise<void> {
+  const seq = ++cloudPreviewSeq;
+  cloudPreviewId.value = item.id;
+  cloudPreviewError.value = "";
+  cloudPreviewLoading.value = true;
+  try {
+    // Probe first so a purged file shows the "expired / refresh" hint instead of a broken element.
+    await checkCloudMedia(props.deviceId, item.mediaId);
+  } catch (err) {
+    if (seq !== cloudPreviewSeq) return;
+    if (isMediaExpiredError(err)) {
+      cloudPreviewError.value = "expired";
+      markCloudThumbBroken(item.id);
+      toast.warning("该云端文件已过期，请刷新列表获取最新记录");
+    } else {
+      cloudPreviewError.value = "failed";
+      toast.error(err instanceof ApiError ? err.message : describeError(err));
+    }
+  } finally {
+    if (seq === cloudPreviewSeq) cloudPreviewLoading.value = false;
+  }
+}
+
+function onCloudPreviewMediaError(): void {
+  // The probe passed but the element itself failed (network drop, decode error, …).
+  cloudPreviewError.value = "failed";
+}
+
+function closeCloudPreview(): void {
+  cloudPreviewSeq++;
+  cloudPreviewId.value = null;
+  cloudPreviewLoading.value = false;
+  cloudPreviewError.value = "";
+}
+
+/* ---------- saving: single item + serial batch ---------- */
+
+interface CloudSaveContext {
+  deviceId: string;
+  webdav: WebdavConfigInput | null;
+  samba: SambaConfigInput | null;
+}
+
+function cloudSaveTargetLabel(target: CloudSaveTarget): string {
+  return target === "webdav" ? "WebDAV" : target === "samba" ? "Samba" : "本地";
+}
+
+function triggerCloudDownload(item: CloudItem): void {
+  if (IS_MOCK) return;
+  const anchor = document.createElement("a");
+  anchor.href = getCloudMediaUrl(props.deviceId, item.mediaId, true);
+  anchor.download = cloudItemFilename(item);
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+}
+
+/** Opens the matching config panel when there is nothing configured to save to yet. */
+function ensureCloudSaveTarget(target: CloudSaveTarget): boolean {
+  if (target === "webdav" && !webdavUseServer.value && !webdavUrl.value.trim()) {
+    webdavSettingsOpen.value = true;
+    toast.warning("请先填写 WebDAV 服务器地址");
+    return false;
+  }
+  if (target === "samba" && !sambaUseServer.value && !sambaShare.value.trim()) {
+    sambaSettingsOpen.value = true;
+    toast.warning("请先填写 Samba 共享路径");
+    return false;
+  }
+  return true;
+}
+
+function buildCloudSaveContext(target: CloudSaveTarget): CloudSaveContext {
+  return {
+    deviceId: props.deviceId,
+    webdav: target === "webdav" ? buildWebdavPayload() : null,
+    samba: target === "samba" ? buildSambaPayload() : null,
+  };
+}
+
+async function runCloudSave(
+  item: CloudItem,
+  target: CloudSaveTarget,
+  ctx: CloudSaveContext,
+): Promise<CloudSaveResponse | null> {
+  if (target === "webdav") return saveCloudToWebdav(ctx.deviceId, item.mediaId, ctx.webdav ?? undefined);
+  if (target === "samba") return saveCloudToSamba(ctx.deviceId, item.mediaId, ctx.samba ?? undefined);
+  triggerCloudDownload(item);
+  return null;
+}
+
+function describeCloudSaveError(err: unknown, item: CloudItem): string {
+  if (isMediaExpiredError(err)) return `${cloudItemFilename(item)} 已在云端过期，请刷新列表`;
+  return `${cloudItemFilename(item)} 保存失败：${err instanceof ApiError ? err.message : describeError(err)}`;
+}
+
+function isCloudItemSaving(item: CloudItem, target: CloudSaveTarget): boolean {
+  return cloudSavingId.value === item.id && cloudSavingTarget.value === target;
+}
+
+async function saveCloudItem(item: CloudItem, target: CloudSaveTarget): Promise<void> {
+  if (cloudBusy.value) return;
+  if (target === "local") {
+    triggerCloudDownload(item);
+    toast.success(IS_MOCK ? `演示模式：已触发下载 ${cloudItemFilename(item)}` : `开始下载 ${cloudItemFilename(item)}`);
+    return;
+  }
+  if (!ensureCloudSaveTarget(target)) return;
+
+  const ctx = buildCloudSaveContext(target);
+  cloudSavingId.value = item.id;
+  cloudSavingTarget.value = target;
+  try {
+    const res = await runCloudSave(item, target, ctx);
+    if (!res) return;
+    const sizeMb = (res.bytes / (1024 * 1024)).toFixed(2);
+    if (target === "webdav") webdavLastSaved.value = `${res.remotePath} (${sizeMb} MB)`;
+    else sambaLastSaved.value = `${res.remotePath} (${sizeMb} MB)`;
+    toast.success(`已保存到 ${cloudSaveTargetLabel(target)}：${res.remotePath}`);
+  } catch (err) {
+    if (isMediaExpiredError(err)) {
+      markCloudThumbBroken(item.id);
+      toast.warning(describeCloudSaveError(err, item));
+      return;
+    }
+    if (target === "samba" && err instanceof ApiError && (err.status === 400 || err.status === 401 || err.status === 403)) {
+      sambaSettingsOpen.value = true;
+    }
+    toast.error(describeCloudSaveError(err, item));
+  } finally {
+    cloudSavingId.value = null;
+    cloudSavingTarget.value = null;
+  }
+}
+
+function cancelCloudBatchSave(): void {
+  cloudBatchRunSeq++;
+  if (cloudBatchActive.value) {
+    cloudBatchActive.value = false;
+    cloudBatchCurrentLabel.value = "";
+    toast.info("已取消云端批量保存队列");
+  }
+}
+
+/**
+ * Saves the selected items one after another (one request at a time, config snapshot up front).
+ * Succeeded items are unchecked when the run ends, so a retry only covers the failed ones.
+ */
+async function startCloudBatchSave(target: CloudSaveTarget): Promise<void> {
+  if (cloudBusy.value) return;
+  const targets = cloudSelectedItems.value;
+  if (targets.length === 0) {
+    toast.warning("请先勾选至少一个云端条目");
+    return;
+  }
+  if (target !== "local" && !ensureCloudSaveTarget(target)) return;
+
+  const runSeq = ++cloudBatchRunSeq;
+  const ctx = buildCloudSaveContext(target);
+  cloudBatchActive.value = true;
+  cloudBatchTarget.value = target;
+  cloudBatchTotal.value = targets.length;
+  cloudBatchDone.value = 0;
+  cloudBatchFailed.value = 0;
+  cloudBatchCurrentLabel.value = "";
+
+  const succeeded = new Set<string>();
+  const failedIds: string[] = [];
+  let expiredCount = 0;
+
+  for (const [index, item] of targets.entries()) {
+    if (runSeq !== cloudBatchRunSeq) break;
+    cloudBatchCurrentLabel.value = cloudItemFilename(item);
+    try {
+      await runCloudSave(item, target, ctx);
+      if (runSeq !== cloudBatchRunSeq) break;
+      succeeded.add(item.id);
+      cloudBatchDone.value += 1;
+    } catch (err) {
+      if (runSeq !== cloudBatchRunSeq) break;
+      failedIds.push(item.id);
+      cloudBatchFailed.value += 1;
+      if (isMediaExpiredError(err)) {
+        expiredCount += 1;
+        markCloudThumbBroken(item.id);
+      }
+      toast.error(describeCloudSaveError(err, item));
+    }
+    if (target === "local" && index < targets.length - 1) {
+      await sleep(CLOUD_LOCAL_DOWNLOAD_SPACING_MS);
+    }
+  }
+
+  if (runSeq !== cloudBatchRunSeq) {
+    // Cancelled: only drop what already succeeded; the rest stays selected for a later retry.
+    cloudSelectedIds.value = cloudSelectedIds.value.filter(id => !succeeded.has(id));
+    return;
+  }
+
+  cloudBatchActive.value = false;
+  cloudBatchCurrentLabel.value = "";
+  cloudSelectedIds.value = failedIds;
+  if (target === "local") {
+    toast.success(`已触发下载 (${cloudBatchDone.value})`);
+  } else if (cloudBatchFailed.value === 0) {
+    toast.success(`云端批量保存完成，共 ${cloudBatchDone.value} 个`);
+  } else {
+    toast.warning(
+      `云端批量保存结束：成功 ${cloudBatchDone.value} 个，失败 ${cloudBatchFailed.value} 个（已保留失败项勾选）`,
+    );
+  }
+  if (expiredCount > 0) {
+    toast.warning(`${expiredCount} 个文件已在云端过期，请刷新列表`);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Load records index                                                   */
 /* ------------------------------------------------------------------ */
 
@@ -1251,7 +1705,7 @@ async function loadRecords(): Promise<void> {
     }
 
     // Automatically start playing the latest recorded segment if nothing is playing yet.
-    if (activeStartTime.value === null && daySegments.value.length > 0) {
+    if (pageMode.value === "sd" && activeStartTime.value === null && daySegments.value.length > 0) {
       const latest = daySegments.value[0]!;
       const autoStart = Math.max(latest.startTime, latest.endTime - 60);
       void playAt(autoStart);
@@ -1274,11 +1728,41 @@ watch(
     selectedDate.value = "";
     view.value = "idle";
     void loadRecords();
+
+    // Cloud state belongs to the previous device: drop it and reload if the cloud view is showing.
+    cloudBatchRunSeq++;
+    cloudState.value = "idle";
+    if (pageMode.value === "cloud") void loadCloudList(true);
   },
 );
 
 watch(selectedDate, () => {
   selectedSegmentStarts.value = [];
+});
+
+watch(pageMode, mode => {
+  if (mode === "cloud") {
+    // Stop the SD-card stream so cloud previews never compete with the relay for bandwidth.
+    teardownPlayer();
+    view.value = "idle";
+    cancelBatchSave();
+    if (cloudState.value === "idle") void loadCloudList(true);
+  } else {
+    cancelCloudBatchSave();
+    closeCloudPreview();
+  }
+});
+
+// Switching tab or date is a new query: selection/preview are cleared and any response that
+// was still in flight for the previous query is discarded by `cloudRequestSeq`.
+watch(cloudTab, () => {
+  cloudState.value = "idle";
+  if (pageMode.value === "cloud") void loadCloudList(true);
+});
+
+watch(cloudFindDate, () => {
+  cloudState.value = "idle";
+  if (pageMode.value === "cloud") void loadCloudList(true);
 });
 
 onMounted(() => {
@@ -1293,6 +1777,9 @@ onBeforeUnmount(() => {
   loadSeq++;
   playSeq++;
   cancelBatchSave();
+  cloudRequestSeq++;
+  cloudPreviewSeq++;
+  cloudBatchRunSeq++;
   document.removeEventListener("fullscreenchange", syncFullscreenState);
   document.removeEventListener("webkitfullscreenchange", syncFullscreenState);
   teardownPlayer();
@@ -1308,7 +1795,7 @@ onBeforeUnmount(() => {
       </button>
 
       <div class="pb__title">
-        <h1 class="pb__name">{{ deviceName }} · 录像回放</h1>
+        <h1 class="pb__name">{{ deviceName }} · {{ pageMode === "sd" ? "录像回放" : "云端记录" }}</h1>
         <span v-if="device" class="badge" :class="isOnline ? 'badge--success' : 'badge--muted'">
           <span class="dot" :class="{ 'dot--on': isOnline }" />
           {{ isOnline ? "在线" : "离线" }}
@@ -1323,7 +1810,10 @@ onBeforeUnmount(() => {
         <span>实时监控</span>
       </button>
 
+      <SegmentedControl v-model="pageMode" :options="PAGE_MODE_OPTIONS" aria-label="记录来源" />
+
       <SegmentedControl
+        v-if="pageMode === 'sd'"
         v-model="speed"
         :options="SPEED_OPTIONS"
         :disabled="speedBusy || !canControl || activeStartTime === null"
@@ -1332,6 +1822,7 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="pb__layout">
+      <template v-if="pageMode === 'sd'">
       <!-- ---------- playback stage ---------- -->
       <section class="card stage">
         <div ref="stageFrameEl" class="stage__frame">
@@ -1908,6 +2399,494 @@ onBeforeUnmount(() => {
           </section>
         </template>
       </aside>
+      </template>
+
+      <template v-else>
+      <!-- ---------- cloud preview stage ---------- -->
+      <section class="card stage">
+        <div ref="stageFrameEl" class="stage__frame">
+          <template v-if="cloudPreviewItem">
+            <div v-if="cloudPreviewLoading" class="stage__overlay">
+              <span class="spinner" />
+              <h2>正在加载云端{{ cloudPreviewIsVideo ? "视频" : "图片" }}…</h2>
+              <p class="stage__hint mono">{{ cloudItemFilename(cloudPreviewItem) }}</p>
+            </div>
+
+            <div v-else-if="cloudPreviewError === 'expired'" class="stage__overlay stage__overlay--warn">
+              <Icon name="warning" :size="40" />
+              <h2>云端文件已过期</h2>
+              <p class="stage__msg">
+                该{{ cloudPreviewIsVideo ? "视频" : "图片" }}已在云端过期或被清理，列表中的这条记录可能已失效。
+              </p>
+              <button class="btn btn--primary" type="button" @click="loadCloudList(true)">
+                <Icon name="refresh" :size="16" />
+                <span>刷新列表</span>
+              </button>
+            </div>
+
+            <div v-else-if="cloudPreviewError === 'failed'" class="stage__overlay stage__overlay--error">
+              <Icon name="error" :size="40" />
+              <h2>预览加载失败</h2>
+              <p class="stage__msg">无法通过本地网关获取该文件，请确认网关已启动且网络正常后重试。</p>
+              <button class="btn btn--primary" type="button" @click="previewCloudItem(cloudPreviewItem)">
+                <Icon name="refresh" :size="16" />
+                <span>重试</span>
+              </button>
+            </div>
+
+            <div v-else-if="IS_MOCK" class="stage__mock" aria-hidden="true">
+              <div class="stage__mock-label">
+                <Icon :name="cloudPreviewIsVideo ? 'video' : 'image'" :size="28" />
+                <span>
+                  演示模式 · {{ cloudItemTitle(cloudPreviewItem) }} · {{ formatCloudTime(cloudPreviewItem.eventTime) }}
+                </span>
+              </div>
+            </div>
+
+            <video
+              v-else-if="cloudPreviewIsVideo"
+              :key="cloudPreviewItem.mediaId"
+              class="stage__video"
+              :src="cloudPreviewUrl"
+              controls
+              playsinline
+              preload="metadata"
+              @error="onCloudPreviewMediaError"
+            />
+            <img
+              v-else
+              :key="cloudPreviewItem.mediaId"
+              class="stage__img"
+              :src="cloudPreviewUrl"
+              :alt="cloudItemFilename(cloudPreviewItem)"
+              @error="onCloudPreviewMediaError"
+            />
+
+            <div v-if="!cloudPreviewLoading && !cloudPreviewError" class="hud hud--cloud">
+              <span class="hud__tag">{{ cloudPreviewIsVideo ? "视频" : "图片" }}</span>
+              <span class="hud__meta">
+                {{ formatCloudTime(cloudPreviewItem.eventTime) }} · {{ cloudItemTitle(cloudPreviewItem) }}
+              </span>
+              <span class="hud__spacer" />
+              <button
+                class="hud__btn"
+                :class="{ 'is-on': isCloudSelected(cloudPreviewItem.id) }"
+                type="button"
+                :title="isCloudSelected(cloudPreviewItem.id) ? '取消勾选' : '勾选以批量保存'"
+                :aria-label="isCloudSelected(cloudPreviewItem.id) ? '取消勾选' : '勾选以批量保存'"
+                :disabled="cloudBatchActive"
+                @click="toggleCloudSelect(cloudPreviewItem.id)"
+              >
+                <Icon name="check" :size="18" />
+              </button>
+              <button
+                class="hud__btn"
+                type="button"
+                title="下载到本地"
+                aria-label="下载到本地"
+                :disabled="cloudBusy"
+                @click="saveCloudItem(cloudPreviewItem, 'local')"
+              >
+                <Icon name="download" :size="18" />
+              </button>
+              <button
+                class="hud__btn"
+                type="button"
+                title="保存到 WebDAV"
+                aria-label="保存到 WebDAV"
+                :disabled="cloudBusy"
+                @click="saveCloudItem(cloudPreviewItem, 'webdav')"
+              >
+                <span v-if="isCloudItemSaving(cloudPreviewItem, 'webdav')" class="spinner spinner--sm" />
+                <Icon v-else name="cloud" :size="18" />
+              </button>
+              <button
+                class="hud__btn"
+                type="button"
+                title="保存到 Samba"
+                aria-label="保存到 Samba"
+                :disabled="cloudBusy"
+                @click="saveCloudItem(cloudPreviewItem, 'samba')"
+              >
+                <span v-if="isCloudItemSaving(cloudPreviewItem, 'samba')" class="spinner spinner--sm" />
+                <Icon v-else name="server" :size="18" />
+              </button>
+              <button
+                class="hud__btn"
+                type="button"
+                :title="isFullscreen ? '退出全屏' : '全屏'"
+                :aria-label="isFullscreen ? '退出全屏' : '全屏'"
+                @click="toggleFullscreen"
+              >
+                <Icon :name="isFullscreen ? 'minimize' : 'maximize'" :size="18" />
+              </button>
+              <button class="hud__btn" type="button" title="关闭预览" aria-label="关闭预览" @click="closeCloudPreview">
+                <Icon name="x" :size="18" />
+              </button>
+            </div>
+          </template>
+
+          <div v-else class="stage__overlay">
+            <Icon name="cloud" :size="36" />
+            <h2>{{ cloudState === "loading" ? "正在读取云端记录…" : "请选择右侧云端条目进行预览" }}</h2>
+            <p class="stage__hint">
+              与 Simshine App 同步的历史抓拍、自动生成的精彩视频和云端事件，可保存到本地 / WebDAV / Samba
+            </p>
+          </div>
+        </div>
+
+        <div v-if="cloudPreviewItem" class="cloud-meta">
+          <span class="cloud-meta__name mono">{{ cloudItemFilename(cloudPreviewItem) }}</span>
+          <span class="badge" :class="cloudPreviewItem.kind === 'video' ? 'badge--accent' : 'badge--muted'">
+            {{ cloudPreviewItem.kind === "video" ? "视频" : "图片" }}
+          </span>
+          <span class="status-tag" :class="`status-tag--${cloudItemTone(cloudPreviewItem)}`">
+            {{ cloudItemTitle(cloudPreviewItem) }}
+          </span>
+          <span class="cloud-meta__time">事件时间 {{ formatCloudTime(cloudPreviewItem.eventTime) }}</span>
+          <span v-if="'createTime' in cloudPreviewItem" class="cloud-meta__time">
+            生成时间 {{ formatCloudTime(cloudPreviewItem.createTime) }}
+          </span>
+        </div>
+      </section>
+
+      <!-- ---------- right sidebar: cloud tabs, filters, selection, items ---------- -->
+      <aside class="card panel">
+        <div class="panel__head">
+          <h2>云端记录 · 抓拍与视频</h2>
+          <button
+            class="btn btn--ghost btn--sm"
+            type="button"
+            :disabled="cloudState === 'loading' || cloudBatchActive"
+            @click="loadCloudList(true)"
+          >
+            <Icon name="refresh" :size="14" :class="{ spin: cloudState === 'loading' }" />
+            <span>刷新列表</span>
+          </button>
+        </div>
+
+        <SegmentedControl
+          v-model="cloudTab"
+          :options="CLOUD_TAB_OPTIONS"
+          :disabled="cloudBatchActive"
+          aria-label="云端记录类型"
+        />
+
+        <!-- Date jump (events): pick any historical day, e.g. in June, or clear for all dates -->
+        <section v-if="cloudTab === 'events'" class="cloud-filter">
+          <div class="cloud-filter__row">
+            <label class="cloud-filter__field">
+              <Icon name="calendar" :size="14" />
+              <span>按日期查找</span>
+              <input
+                v-model="cloudFindDate"
+                class="webdav-cfg__input cloud-filter__date"
+                type="date"
+                :disabled="cloudBatchActive"
+                aria-label="按日期筛选云端事件"
+              />
+            </label>
+            <button
+              v-if="cloudFindDate"
+              class="btn btn--ghost btn--xs"
+              type="button"
+              :disabled="cloudBatchActive"
+              @click="cloudFindDate = ''"
+            >
+              全部日期
+            </button>
+          </div>
+          <p class="cloud-filter__hint">
+            可直接跳到历史记录（例如 6 月的任意一天）；留空则按时间倒序浏览全部事件。
+          </p>
+        </section>
+
+        <div v-if="cloudState === 'loading'" class="panel__state">
+          <span class="spinner" />
+          <p>正在从 Simshine 云端读取{{ cloudTab === "moments" ? "精彩抓拍与视频" : "事件记录" }}…</p>
+        </div>
+
+        <div v-else-if="cloudState === 'error'" class="panel__state panel__state--error">
+          <Icon name="warning" :size="28" />
+          <p>{{ cloudError || "无法读取云端记录" }}</p>
+          <button class="btn btn--primary btn--sm" type="button" @click="loadCloudList(true)">重试</button>
+        </div>
+
+        <div v-else-if="cloudState === 'empty'" class="panel__state">
+          <Icon name="image" :size="28" />
+          <p v-if="cloudFindDate">{{ cloudFindDate }} 没有云端事件，点击「全部日期」查看其他日期。</p>
+          <p v-else>云端暂无{{ cloudTab === "moments" ? "精彩抓拍与视频" : "事件记录" }}。</p>
+        </div>
+
+        <template v-else-if="cloudState === 'ready'">
+          <div class="cloud-summary">
+            <span>共 {{ cloudTotal }} 条 · 已加载 {{ cloudItems.length }}</span>
+            <button
+              v-if="cloudHasMore"
+              class="btn btn--ghost btn--xs"
+              type="button"
+              :disabled="cloudLoadingMore || cloudBatchActive"
+              @click="loadCloudList(false)"
+            >
+              <span>{{ cloudLoadingMore ? "加载中…" : "加载更多" }}</span>
+            </button>
+          </div>
+
+          <div class="batch-bar">
+            <div class="batch-bar__sel">
+              <button class="btn btn--ghost btn--xs" type="button" :disabled="cloudBatchActive" @click="selectAllCloudItems">
+                全选
+              </button>
+              <button
+                v-if="cloudSelectedIds.length > 0"
+                class="btn btn--ghost btn--xs"
+                type="button"
+                :disabled="cloudBatchActive"
+                @click="clearCloudSelection"
+              >
+                清空 ({{ cloudSelectedIds.length }})
+              </button>
+            </div>
+          </div>
+
+          <div v-if="cloudSelectedIds.length > 0 || cloudBatchActive" class="batch-actions batch-actions--3">
+            <template v-if="!cloudBatchActive">
+              <button
+                class="btn btn--primary btn--sm"
+                type="button"
+                :disabled="cloudSavingId !== null"
+                @click="startCloudBatchSave('webdav')"
+              >
+                <Icon name="cloud" :size="14" />
+                <span>WebDAV ({{ cloudSelectedIds.length }})</span>
+              </button>
+              <button
+                class="btn btn--ghost btn--sm"
+                type="button"
+                :disabled="cloudSavingId !== null"
+                @click="startCloudBatchSave('samba')"
+              >
+                <Icon name="server" :size="14" />
+                <span>Samba ({{ cloudSelectedIds.length }})</span>
+              </button>
+              <button
+                class="btn btn--ghost btn--sm"
+                type="button"
+                :disabled="cloudSavingId !== null"
+                @click="startCloudBatchSave('local')"
+              >
+                <Icon name="download" :size="14" />
+                <span>本地 ({{ cloudSelectedIds.length }})</span>
+              </button>
+            </template>
+            <div v-else class="batch-progress">
+              <div class="batch-progress__row">
+                <span>
+                  {{ cloudBatchTarget === "local" ? "正在批量下载" : cloudBatchTarget === "samba" ? "正在传 Samba" : "正在传 WebDAV" }}
+                  {{ cloudBatchDone + cloudBatchFailed }}/{{ cloudBatchTotal }}
+                  <template v-if="cloudBatchCurrentLabel"> · {{ cloudBatchCurrentLabel }}</template>
+                </span>
+                <button class="btn btn--ghost btn--xs" type="button" @click="cancelCloudBatchSave">取消</button>
+              </div>
+              <div class="batch-progress__bar">
+                <div
+                  class="batch-progress__fill"
+                  :style="{ width: `${cloudBatchTotal ? ((cloudBatchDone + cloudBatchFailed) / cloudBatchTotal) * 100 : 0}%` }"
+                />
+              </div>
+            </div>
+          </div>
+
+          <!-- Storage targets: same WebDAV / Samba panels and payload builders as SD-card saving -->
+          <section class="ctl">
+            <h3 class="ctl__title"><Icon name="server" :size="16" />保存目标（WebDAV / Samba）</h3>
+
+            <div class="webdav-cfg">
+              <button class="webdav-cfg__toggle" type="button" @click="webdavSettingsOpen = !webdavSettingsOpen">
+                <span>{{ webdavSettingsOpen ? "收起 WebDAV 设置" : "配置 WebDAV 服务器" }}</span>
+                <span v-if="webdavUseServer && webdavServerConfigured" class="badge badge--sm badge--success">已用网关预设</span>
+                <span v-else-if="webdavUrl.trim()" class="badge badge--sm badge--accent">已配置</span>
+              </button>
+
+              <div v-if="webdavSettingsOpen" class="webdav-cfg__form">
+                <label v-if="webdavServerConfigured" class="webdav-cfg__check">
+                  <input v-model="webdavUseServer" type="checkbox" />
+                  <span>使用网关环境变量预设的 WebDAV</span>
+                </label>
+                <template v-if="!webdavUseServer || !webdavServerConfigured">
+                  <input
+                    v-model="webdavUrl"
+                    class="webdav-cfg__input"
+                    type="url"
+                    placeholder="WebDAV 地址（如 http://192.168.1.10:5244/dav）"
+                  />
+                  <div class="webdav-cfg__grid">
+                    <input v-model="webdavUser" class="webdav-cfg__input" type="text" placeholder="用户名" />
+                    <input v-model="webdavPass" class="webdav-cfg__input" type="password" placeholder="密码" />
+                  </div>
+                </template>
+                <input
+                  v-model="webdavBasePath"
+                  class="webdav-cfg__input"
+                  type="text"
+                  placeholder="保存子目录（默认 /hmbb-playback）"
+                />
+                <div class="webdav-cfg__foot">
+                  <label class="webdav-cfg__check">
+                    <input v-model="webdavRemember" type="checkbox" />
+                    <span>记住配置</span>
+                  </label>
+                  <button class="btn btn--ghost btn--xs" type="button" :disabled="webdavTesting" @click="runWebdavTest">
+                    {{ webdavTesting ? "测试中…" : "测试连接" }}
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="webdavLastSaved" class="webdav-cfg__saved mono">
+                WebDAV 已保存：{{ webdavLastSaved }}
+              </p>
+            </div>
+
+            <div class="webdav-cfg">
+              <button class="webdav-cfg__toggle" type="button" @click="sambaSettingsOpen = !sambaSettingsOpen">
+                <span>{{ sambaSettingsOpen ? "收起 Samba 设置" : "配置 Samba 共享" }}</span>
+                <span v-if="sambaUseServer && sambaServerConfigured" class="badge badge--sm badge--success">已用网关预设</span>
+                <span v-else-if="sambaShare.trim()" class="badge badge--sm badge--accent">已配置</span>
+              </button>
+
+              <div v-if="sambaSettingsOpen" class="webdav-cfg__form">
+                <label v-if="sambaServerConfigured" class="webdav-cfg__check">
+                  <input v-model="sambaUseServer" type="checkbox" />
+                  <span>使用网关环境变量预设的 Samba</span>
+                </label>
+                <template v-if="!sambaUseServer || !sambaServerConfigured">
+                  <input
+                    v-model="sambaShare"
+                    class="webdav-cfg__input"
+                    type="text"
+                    placeholder="共享路径（如 //192.168.1.10/baby 或 //192.168.1.10/share/子目录）"
+                  />
+                  <div class="webdav-cfg__grid">
+                    <input v-model="sambaUser" class="webdav-cfg__input" type="text" placeholder="用户名（访客留空）" />
+                    <input v-model="sambaPass" class="webdav-cfg__input" type="password" placeholder="密码（仅当前会话）" />
+                  </div>
+                  <input
+                    v-model="sambaDomain"
+                    class="webdav-cfg__input"
+                    type="text"
+                    placeholder="工作组 / 域（可选，如 WORKGROUP）"
+                  />
+                </template>
+                <input
+                  v-model="sambaBasePath"
+                  class="webdav-cfg__input"
+                  type="text"
+                  placeholder="保存子目录（默认 /hmbb-playback）"
+                />
+                <div class="webdav-cfg__foot">
+                  <label class="webdav-cfg__check">
+                    <input v-model="sambaRemember" type="checkbox" />
+                    <span>记住地址与用户名</span>
+                  </label>
+                  <button class="btn btn--ghost btn--xs" type="button" :disabled="sambaTesting" @click="runSambaTest">
+                    {{ sambaTesting ? "测试中…" : "测试连接" }}
+                  </button>
+                </div>
+              </div>
+
+              <p v-if="sambaLastSaved" class="webdav-cfg__saved mono">
+                Samba 已保存：{{ sambaLastSaved }}
+              </p>
+            </div>
+          </section>
+
+          <!-- Item list: preview on click, checkbox for batch save, per-item save buttons -->
+          <section class="ctl">
+            <h3 class="ctl__title">
+              <Icon :name="cloudTab === 'moments' ? 'image' : 'info'" :size="16" />
+              {{ cloudTab === "moments" ? "精彩抓拍与视频" : "云端事件" }}（{{ cloudItems.length }}）
+            </h3>
+            <div class="cloud-list">
+              <div
+                v-for="item in cloudItems"
+                :key="item.id"
+                class="cloud-item"
+                :class="{ 'is-active': cloudPreviewId === item.id, 'is-selected': isCloudSelected(item.id) }"
+              >
+                <input
+                  type="checkbox"
+                  class="seg-item__chk"
+                  :checked="isCloudSelected(item.id)"
+                  :disabled="cloudBatchActive"
+                  :aria-label="`选择 ${cloudItemFilename(item)}`"
+                  @change="toggleCloudSelect(item.id)"
+                />
+                <button
+                  class="cloud-item__thumb"
+                  type="button"
+                  :aria-label="`预览 ${cloudItemFilename(item)}`"
+                  @click="previewCloudItem(item)"
+                >
+                  <img
+                    v-if="!IS_MOCK && !cloudBrokenThumbs[item.id] && cloudShowThumb(item)"
+                    :src="cloudThumbUrl(item)"
+                    alt=""
+                    loading="lazy"
+                    @error="markCloudThumbBroken(item.id)"
+                  />
+                  <span v-else class="cloud-item__thumb-ph">
+                    <Icon :name="item.kind === 'video' ? 'video' : 'image'" :size="22" />
+                  </span>
+                  <span class="cloud-item__kind" :class="item.kind === 'video' ? 'cloud-item__kind--video' : 'cloud-item__kind--image'">
+                    {{ item.kind === "video" ? "视频" : "图片" }}
+                  </span>
+                  <span v-if="cloudBrokenThumbs[item.id]" class="cloud-item__expired">已失效</span>
+                </button>
+                <button class="cloud-item__body" type="button" @click="previewCloudItem(item)">
+                  <span class="cloud-item__time mono">{{ formatCloudTime(item.eventTime) }}</span>
+                  <span class="status-tag" :class="`status-tag--${cloudItemTone(item)}`">{{ cloudItemTitle(item) }}</span>
+                  <span class="cloud-item__file">{{ cloudItemFilename(item) }}</span>
+                </button>
+                <div class="cloud-item__actions">
+                  <button
+                    class="icon-btn icon-btn--xs"
+                    type="button"
+                    title="下载到本地"
+                    aria-label="下载到本地"
+                    :disabled="cloudBusy"
+                    @click="saveCloudItem(item, 'local')"
+                  >
+                    <Icon name="download" :size="15" />
+                  </button>
+                  <button
+                    class="icon-btn icon-btn--xs"
+                    type="button"
+                    title="保存到 WebDAV"
+                    aria-label="保存到 WebDAV"
+                    :disabled="cloudBusy"
+                    @click="saveCloudItem(item, 'webdav')"
+                  >
+                    <span v-if="isCloudItemSaving(item, 'webdav')" class="spinner spinner--sm" />
+                    <Icon v-else name="cloud" :size="15" />
+                  </button>
+                  <button
+                    class="icon-btn icon-btn--xs"
+                    type="button"
+                    title="保存到 Samba"
+                    aria-label="保存到 Samba"
+                    :disabled="cloudBusy"
+                    @click="saveCloudItem(item, 'samba')"
+                  >
+                    <span v-if="isCloudItemSaving(item, 'samba')" class="spinner spinner--sm" />
+                    <Icon v-else name="server" :size="15" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </template>
+      </aside>
+      </template>
     </main>
   </div>
 </template>
