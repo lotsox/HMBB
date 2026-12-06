@@ -4,6 +4,7 @@
  * Contract: every response matches `web/src/types.ts`; credentials stay in {@link Session}.
  * The only browser state is the opaque HttpOnly `sid` cookie.
  */
+import { createReadStream } from "node:fs";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
@@ -13,6 +14,15 @@ import {
   type PtzDirection,
   type QualityLevel,
 } from "./commands.js";
+import {
+  CloudMediaError,
+  type CachedCloudMedia,
+  type CloudMediaRef,
+  buildCloudMediaFilename,
+  parseRangeHeader,
+  secureCloudMediaFetch,
+  uploadStreamToWebdav,
+} from "./cloudMedia.js";
 import {
   type RelayCommandOutcome,
   RelayError,
@@ -25,11 +35,14 @@ import {
   toNodeReadable,
 } from "./media.js";
 import type { Session, SessionStore } from "./session.js";
-import { SessionExpiredError } from "./upstream.js";
-import type { UpstreamClient } from "./upstream.js";
+import { SessionExpiredError, UpstreamError, type UpstreamClient } from "./upstream.js";
 import {
   QUALITY_LEVELS,
   SID_COOKIE,
+  type CloudEventItem,
+  type CloudListResult,
+  type CloudMediaKind,
+  type CloudMomentItem,
   type DeviceItem,
   type PlaybackGrant,
 } from "./types.js";
@@ -65,6 +78,8 @@ export interface RouteDependencies {
   upstream: UpstreamClient;
   relayOrigin: string;
   fetchFn: typeof fetch;
+  /** Cloud media (OSS) fetcher; defaults to the SSRF-guarded `secureCloudMediaFetch`. */
+  mediaFetchFn?: typeof fetch;
   nowFn: () => number;
   webdavEnv?: WebdavEnvDefaults;
   sambaEnv?: SambaEnvDefaults;
@@ -72,6 +87,14 @@ export interface RouteDependencies {
 }
 
 const UNAUTHORIZED = { ok: false as const, reason: "unauthorized" };
+
+/** `Range`/`download` requests on cloud media share one download per `mediaId`; cap pages at 100. */
+const MAX_CLOUD_PAGE_SIZE = 100;
+const MEDIA_EXPIRED = {
+  ok: false as const,
+  reason: "media_expired" as const,
+  message: "云端媒体索引已过期，请刷新列表",
+};
 
 function cookieSession(request: FastifyRequest, sessions: SessionStore): Session | null {
   return sessions.get(request.cookies?.[SID_COOKIE]);
@@ -241,6 +264,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
   const webdavEnv = deps.webdavEnv ?? readWebdavEnvDefaults();
   const sambaEnv = deps.sambaEnv ?? readSambaEnvDefaults();
   const sambaRunner = deps.sambaRunner ?? runSmbclient;
+  const mediaFetchFn = deps.mediaFetchFn ?? secureCloudMediaFetch;
 
   /* ------------------------------------------------------------------ auth */
 
@@ -1580,6 +1604,375 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDependencies): v
       }
     },
   );
+
+  /* ----------------------------------------------------------------- cloud */
+
+  /** Positive safe integer from a query value, or `null` (cap applies when given). */
+  function parseCloudInt(value: unknown, cap = Number.MAX_SAFE_INTEGER): number | null {
+    const parsed = parsePositiveInt(value);
+    return parsed !== null && parsed <= cap ? parsed : null;
+  }
+
+  /** Common prefix of every cloud route: session, device whitelist, device ownership. */
+  async function beginCloudRequest(
+    request: FastifyRequest & { params: { id: string } },
+    reply: FastifyReply,
+  ): Promise<{ session: Session; device: DeviceItem } | null> {
+    const session = requireSession(request, reply, sessions);
+    if (!session) return null;
+    if (!(await ensureDevicesLoaded(session, upstream, request, reply, sessions))) return null;
+    const device = deviceOrForbidden(session, request.params.id, reply);
+    if (!device) return null;
+    return { session, device };
+  }
+
+  /** Maps upstream failures of the two list endpoints onto the browser contract. */
+  function handleCloudListError(
+    error: unknown,
+    session: Session,
+    request: FastifyRequest,
+    reply: FastifyReply,
+  ): FastifyReply {
+    if (error instanceof SessionExpiredError) {
+      return handleSessionExpired(error, session, request, reply, sessions);
+    }
+    const message = error instanceof UpstreamError || error instanceof Error ? error.message : "获取云端记录失败";
+    return reply.code(502).send({ ok: false, reason: "upstream_error", message });
+  }
+
+  /** Binds one raw upstream entry to an opaque `mediaId` of this session. */
+  function registerCloudRef(
+    session: Session,
+    device: DeviceItem,
+    raw: { id: string; eventTime: string; mediaUrl: string; secretName: string; kind: CloudMediaKind },
+    filename: string,
+  ): string {
+    return session.registerCloudMedia({
+      deviceId: device.deviceId,
+      url: raw.mediaUrl,
+      secretName: raw.secretName,
+      kind: raw.kind,
+      filename,
+      eventTime: raw.eventTime,
+    });
+  }
+
+  /** Resolves `mediaId` for `device` and returns the session's store; `null` after replying. */
+  function resolveCloudRef(
+    session: Session,
+    device: DeviceItem,
+    mediaId: string,
+    reply: FastifyReply,
+  ): { ref: CloudMediaRef; store: NonNullable<ReturnType<Session["getCloudMediaStore"]>> } | null {
+    // The id is only meaningful inside this session and only for the device it was listed for.
+    const ref = session.getCloudMedia(mediaId);
+    const store = session.getCloudMediaStore();
+    if (!ref || !store || ref.deviceId !== device.deviceId) {
+      void reply.code(404).send(MEDIA_EXPIRED);
+      return null;
+    }
+    return { ref, store };
+  }
+
+  /** Replies a {@link CloudMediaError} and returns `true`; `false` for any other error. */
+  function replyCloudMediaError(error: unknown, reply: FastifyReply, fallback: string): FastifyReply {
+    if (error instanceof CloudMediaError) {
+      return reply.code(error.status).send({ ok: false, reason: error.reason, message: error.message });
+    }
+    const message = error instanceof Error ? error.message : fallback;
+    return reply.code(502).send({ ok: false, reason: "media_fetch_failed", message });
+  }
+
+  app.get<{ Params: { id: string }; Querystring: { findDate?: unknown; pageNum?: unknown; pageSize?: unknown } }>(
+    "/api/devices/:id/cloud/events",
+    async (request, reply) => {
+      const ctx = await beginCloudRequest(request, reply);
+      if (!ctx) return reply;
+      const { session, device } = ctx;
+
+      const pageNum = parseCloudInt(request.query?.pageNum ?? 1);
+      const pageSize = parseCloudInt(request.query?.pageSize ?? 20, MAX_CLOUD_PAGE_SIZE);
+      const findDate = request.query?.findDate;
+      if (pageNum === null || pageSize === null) {
+        return reply.code(400).send({ ok: false, reason: "invalid_request", message: "分页参数无效" });
+      }
+      if (findDate !== undefined && (typeof findDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(findDate))) {
+        return reply.code(400).send({ ok: false, reason: "invalid_request", message: "日期格式应为 YYYY-MM-DD" });
+      }
+
+      let page;
+      try {
+        page = await upstream.getBabyEventsByDeviceId(session, device, {
+          findDate: typeof findDate === "string" ? findDate : undefined,
+          pageNum,
+          pageSize,
+        });
+      } catch (error) {
+        return handleCloudListError(error, session, request, reply);
+      }
+      if (session.isDestroyed) return replySessionDestroyed(request, reply, session);
+
+      const items: CloudEventItem[] = page.items.map(raw => {
+        const filename = buildCloudMediaFilename(raw.id, raw.eventTime, raw.kind);
+        return {
+          id: raw.id,
+          mediaId: registerCloudRef(session, device, raw, filename),
+          deviceId: device.deviceId,
+          eventTime: raw.eventTime,
+          eventType: raw.eventType,
+          kind: raw.kind,
+          filename,
+        };
+      });
+      const result: CloudListResult<CloudEventItem> = {
+        items,
+        total: page.total,
+        pageNum: page.pageNum,
+        pageSize: page.pageSize,
+        hasMore: page.hasMore,
+      };
+      return reply.code(200).send({ ok: true, ...result });
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { pageNum?: unknown; pageSize?: unknown; dataType?: unknown } }>(
+    "/api/devices/:id/cloud/moments",
+    async (request, reply) => {
+      const ctx = await beginCloudRequest(request, reply);
+      if (!ctx) return reply;
+      const { session, device } = ctx;
+
+      const pageNum = parseCloudInt(request.query?.pageNum ?? 1);
+      const pageSize = parseCloudInt(request.query?.pageSize ?? 20, MAX_CLOUD_PAGE_SIZE);
+      const dataType = parseCloudInt(request.query?.dataType ?? 0);
+      if (pageNum === null || pageSize === null || dataType === null) {
+        return reply.code(400).send({ ok: false, reason: "invalid_request", message: "分页参数无效" });
+      }
+
+      let page;
+      try {
+        page = await upstream.getMarvellousInfo(session, device, { pageNum, pageSize, dataType });
+      } catch (error) {
+        return handleCloudListError(error, session, request, reply);
+      }
+      if (session.isDestroyed) return replySessionDestroyed(request, reply, session);
+
+      const items: CloudMomentItem[] = page.items.map(raw => {
+        const filename = buildCloudMediaFilename(raw.id, raw.eventTime, raw.kind);
+        const item: CloudMomentItem = {
+          id: raw.id,
+          mediaId: registerCloudRef(session, device, raw, filename),
+          deviceId: device.deviceId,
+          eventTime: raw.eventTime,
+          createTime: raw.createTime,
+          kind: raw.kind,
+          filename,
+        };
+        // The cover image is addressed through its own opaque id so its OSS URL stays hidden too.
+        if (raw.thumbUrl.length > 0 && raw.thumbUrl !== raw.mediaUrl) {
+          item.thumbMediaId = registerCloudRef(
+            session,
+            device,
+            { ...raw, mediaUrl: raw.thumbUrl, kind: "image" },
+            buildCloudMediaFilename(`${raw.id}-thumb`, raw.eventTime, "image"),
+          );
+        }
+        return item;
+      });
+      const result: CloudListResult<CloudMomentItem> = {
+        items,
+        total: page.total,
+        pageNum: page.pageNum,
+        pageSize: page.pageSize,
+        hasMore: page.hasMore,
+      };
+      return reply.code(200).send({ ok: true, ...result });
+    },
+  );
+
+  app.get<{ Params: { id: string; mediaId: string }; Querystring: { download?: unknown } }>(
+    "/api/devices/:id/cloud/media/:mediaId",
+    async (request, reply) => {
+      const ctx = await beginCloudRequest(request, reply);
+      if (!ctx) return reply;
+      const { session, device } = ctx;
+
+      const resolved = resolveCloudRef(session, device, request.params.mediaId, reply);
+      if (!resolved) return reply;
+      const { ref, store } = resolved;
+
+      let cached: CachedCloudMedia;
+      try {
+        cached = await store.fetch(ref, mediaFetchFn);
+      } catch (error) {
+        return replyCloudMediaError(error, reply, "云端媒体下载失败");
+      }
+      // Resumed after an await: logout / `500713` handled elsewhere may have destroyed the session
+      // (and unlinked its temp files) while the download was running.
+      if (session.isDestroyed) return replySessionDestroyed(request, reply, session);
+
+      const isDownload = request.query?.download === "1" || request.query?.download === "true";
+      reply.header("Cache-Control", "private, max-age=300");
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("Accept-Ranges", "bytes");
+      reply.header("Content-Type", cached.mime);
+      reply.header(
+        "Content-Disposition",
+        `${isDownload ? "attachment" : "inline"}; filename="${cached.filename}"`,
+      );
+
+      const range = parseRangeHeader(request.headers.range, cached.size);
+      if (range.kind === "unsatisfiable") {
+        reply.header("Content-Range", `bytes */${cached.size}`);
+        return reply.code(416).send({ ok: false, reason: "range_not_satisfiable", message: "请求的字节范围无效" });
+      }
+      if (range.kind === "range") {
+        const { start, end } = range.range;
+        reply.code(206);
+        reply.header("Content-Range", `bytes ${start}-${end}/${cached.size}`);
+        reply.header("Content-Length", String(end - start + 1));
+        return reply.send(createReadStream(cached.path, { start, end }));
+      }
+      reply.header("Content-Length", String(cached.size));
+      return reply.send(createReadStream(cached.path));
+    },
+  );
+
+  /** Downloads `mediaId` and uploads the decrypted file; shared by the WebDAV and Samba routes. */
+  async function saveCloudMedia(
+    ctx: { session: Session; device: DeviceItem },
+    request: FastifyRequest,
+    reply: FastifyReply,
+    upload: (cached: CachedCloudMedia, signal: AbortSignal) => Promise<{ remotePath: string; bytes: number }>,
+    failure: { reason: string; fallback: string },
+  ): Promise<FastifyReply> {
+    const { session, device } = ctx;
+    const body = isRecord(request.body) ? request.body : undefined;
+    const mediaId = typeof body?.mediaId === "string" ? body.mediaId.trim() : "";
+    if (mediaId.length === 0) {
+      return reply.code(400).send({ ok: false, reason: "invalid_request", message: "缺少 mediaId" });
+    }
+    const resolved = resolveCloudRef(session, device, mediaId, reply);
+    if (!resolved) return reply;
+    const { ref, store } = resolved;
+
+    // The download and the upload are both cancelled when the browser goes away or the
+    // session dies (logout / upstream `500713`).
+    const controller = new AbortController();
+    const unregister = session.registerStream(controller);
+    let cleaned = false;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      unregister();
+    };
+    reply.raw.once("close", () => {
+      if (!reply.raw.writableEnded) controller.abort();
+      cleanup();
+    });
+
+    try {
+      const cached = await store.fetch(ref, mediaFetchFn, controller.signal);
+      if (session.isDestroyed) {
+        cleanup();
+        return replySessionDestroyed(request, reply, session);
+      }
+      const result = await upload(cached, controller.signal);
+      cleanup();
+      return reply.code(200).send({ ok: true, remotePath: result.remotePath, bytes: result.bytes });
+    } catch (error) {
+      cleanup();
+      if (controller.signal.aborted) {
+        return reply.code(499).send({ ok: false, reason: "client_closed" });
+      }
+      if (error instanceof CloudMediaError) {
+        return replyCloudMediaError(error, reply, failure.fallback);
+      }
+      if (error instanceof WebdavError) {
+        return reply.code(error.status ?? 502).send({ ok: false, reason: "webdav_error", message: error.message });
+      }
+      if (error instanceof SambaError) {
+        return reply.code(error.status ?? 502).send({ ok: false, reason: "samba_error", message: error.message });
+      }
+      const message = error instanceof Error ? error.message : failure.fallback;
+      return reply.code(502).send({ ok: false, reason: failure.reason, message });
+    }
+  }
+
+  /** `<basePath>/<device>/cloud` segments shared by both save destinations. */
+  function cloudDirSegments(device: DeviceItem, basePath: string, sanitize: (raw: string, fallback: string) => string): string[] {
+    const baseSegments = basePath
+      .split("/")
+      .filter(Boolean)
+      .map(segment => sanitize(segment, "hmbb-playback"));
+    const deviceSegment = sanitize(device.deviceName || device.deviceId, device.deviceId);
+    return [...baseSegments, deviceSegment, "cloud"];
+  }
+
+  app.post<{ Params: { id: string } }>("/api/devices/:id/cloud/save-webdav", async (request, reply) => {
+    const ctx = await beginCloudRequest(request, reply);
+    if (!ctx) return reply;
+
+    const body = isRecord(request.body) ? request.body : undefined;
+    let webdavConfig;
+    try {
+      webdavConfig = resolveWebdavConfig(parseWebdavInput(body?.webdav), webdavEnv);
+    } catch (error) {
+      if (error instanceof WebdavError) {
+        return reply.code(error.status ?? 400).send({ ok: false, reason: "webdav_invalid", message: error.message });
+      }
+      throw error;
+    }
+
+    return saveCloudMedia(
+      ctx,
+      request,
+      reply,
+      async (cached, signal) =>
+        uploadStreamToWebdav(
+          fetchFn,
+          webdavConfig,
+          cloudDirSegments(ctx.device, webdavConfig.basePath, sanitizePathSegment),
+          cached.filename,
+          createReadStream(cached.path),
+          cached.mime,
+          signal,
+        ),
+      { reason: "webdav_error", fallback: "保存到 WebDAV 失败" },
+    );
+  });
+
+  app.post<{ Params: { id: string } }>("/api/devices/:id/cloud/save-samba", async (request, reply) => {
+    const ctx = await beginCloudRequest(request, reply);
+    if (!ctx) return reply;
+
+    const body = isRecord(request.body) ? request.body : undefined;
+    let sambaConfig;
+    try {
+      sambaConfig = resolveSambaConfig(parseSambaInput(body?.samba), sambaEnv);
+    } catch (error) {
+      if (error instanceof SambaError) {
+        return reply.code(error.status ?? 400).send({ ok: false, reason: "samba_invalid", message: error.message });
+      }
+      throw error;
+    }
+
+    return saveCloudMedia(
+      ctx,
+      request,
+      reply,
+      async (cached, signal) =>
+        uploadFlvStreamToSamba(
+          sambaConfig,
+          cloudDirSegments(ctx.device, sambaConfig.basePath, sanitizeSambaSegment),
+          cached.filename,
+          createReadStream(cached.path),
+          sambaRunner,
+          signal,
+        ),
+      { reason: "samba_error", fallback: "保存到 Samba 失败" },
+    );
+  });
 
   /* --------------------------------------------------------------- command */
 

@@ -170,6 +170,52 @@ export function encryptDeviceCommand(message: string, deviceId: string): string 
   return output.subarray(0, output.length - 1).toString("latin1");
 }
 
+/**
+ * Exact equivalent of `decryptBaby` in `libImageDecrypt.so` (`ImageDecrypt.c`, the inverse of
+ * `EncryptUtils.encrypt` above) for cloud media (event snapshots / moment videos fetched from OSS).
+ *
+ * Layout of an encrypted object:
+ *   `[key[2]] [permuted block 0] [permuted block 1] ... [permuted block N-1] [verbatim remainder]`
+ * i.e. `prefixLen = 1 + 4 * N` bytes of scrambled header followed by the untouched body.
+ *
+ * Per 4-byte block `k` with `c = key[k % len(key)]`:
+ *   `a = c % 6`, `b = floor(c / 10) % 6`; if `a == b` then `a = (a + 1) % 6`
+ *   plain = OP[a](OP[b](cipher))           (every OP entry is a transposition, hence self-inverse)
+ *
+ * Decision table (matches the native code's early-outs):
+ * - `prefixLen <= 0` or no key        -> `buf` verbatim (nothing to decrypt)
+ * - key shorter than 3 bytes, empty input, or `buf[0] != key[2]` -> `buf` verbatim: the object is
+ *   unencrypted plaintext (a JPEG/PNG/MP4 cannot start with the key's marker byte by accident)
+ * - otherwise `prefixLen` must be `1 + 4N` with `N >= 1` and fit inside `buf`, else
+ *   `Error("invalid encrypted media header")` is thrown.
+ *
+ * The permutation table is the native `Op_Func` table shared with {@link encryptDeviceCommand}.
+ */
+export function decryptCloudMedia(buf: Buffer, prefixLen: number, keyStr: string): Buffer {
+  if (prefixLen <= 0 || !keyStr) return buf;
+  const keyBuf = Buffer.from(keyStr, "utf8");
+  if (keyBuf.length < 3 || buf.length === 0 || buf[0] !== keyBuf[2]) return buf;
+  if (prefixLen < 5 || (prefixLen - 1) % 4 !== 0 || buf.length < prefixLen) {
+    throw new Error("invalid encrypted media header");
+  }
+
+  const out = Buffer.allocUnsafe(buf.length - 1);
+  const blocks = (prefixLen - 1) / 4;
+  for (let k = 0; k < blocks; k += 1) {
+    const c = keyBuf[k % keyBuf.length] as number;
+    const b = Math.floor(c / 10) % 6;
+    let a = c % 6;
+    if (a === b) a = (a + 1) % 6;
+
+    const cipher = buf.subarray(1 + k * 4, 1 + (k + 1) * 4);
+    const tmp = permuteCommandBlock(cipher, COMMAND_PERMUTATIONS[b] as readonly number[]);
+    out.set(permuteCommandBlock(tmp, COMMAND_PERMUTATIONS[a] as readonly number[]), k * 4);
+  }
+  // Everything past the scrambled prefix is stored verbatim.
+  buf.copy(out, prefixLen - 1, prefixLen);
+  return out;
+}
+
 function permuteCommandBlock(
   block: Buffer,
   permutation: readonly number[],

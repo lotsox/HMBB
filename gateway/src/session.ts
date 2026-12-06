@@ -7,17 +7,23 @@
  */
 import { randomBytes } from "node:crypto";
 
+import { CloudMediaStore, type CloudMediaRef } from "./cloudMedia.js";
 import type { PersistedSessionRecord } from "./state.js";
 import type { DeviceItem, PlaybackGrant, UpstreamCredentials } from "./types.js";
 
 /** Idle lifetime of a browser session. */
 export const SESSION_TTL_MS = 24 * 60 * 60 * 1_000;
 
+/** Upper bound of opaque cloud `mediaId`s kept per session; the oldest entry is dropped first. */
+export const MAX_CLOUD_MEDIA_REFS = 2000;
+
 export interface SessionOptions {
   nowFn?: () => number;
   createdAt?: number;
   lastSeenAt?: number;
   onTokenRotate?: () => void;
+  /** Parent directory for the session's decrypted cloud-media temp dir (tests). */
+  cloudMediaTmpRoot?: string;
 }
 
 /** Creates an unguessable opaque session identifier. */
@@ -61,9 +67,17 @@ export class Session {
   private readonly latestGrantIds = new Map<string, string>();
   /** AbortControllers for every open FLV relay stream owned by this session. */
   readonly activeStreams = new Set<AbortController>();
+  /**
+   * Opaque `mediaId -> CloudMediaRef` registry for cloud snapshots / moments (bounded FIFO,
+   * {@link MAX_CLOUD_MEDIA_REFS}). The OSS URL and `secretName` key live only here.
+   */
+  private readonly cloudMedia = new Map<string, CloudMediaRef>();
+  /** Temp-file cache of decrypted cloud media; created on first use, removed by {@link destroy}. */
+  private cloudMediaStore: CloudMediaStore | undefined;
 
   private readonly nowFn: () => number;
   private readonly onTokenRotate?: () => void;
+  private readonly cloudMediaTmpRoot: string | undefined;
 
   constructor(
     credentials: UpstreamCredentials,
@@ -77,6 +91,7 @@ export class Session {
     this.uniqueDevice = credentials.uniqueDevice;
     this.nowFn = options.nowFn ?? Date.now;
     this.onTokenRotate = options.onTokenRotate;
+    this.cloudMediaTmpRoot = options.cloudMediaTmpRoot;
     this.createdAt = options.createdAt ?? this.nowFn();
     this.lastSeenAt = options.lastSeenAt ?? this.createdAt;
   }
@@ -261,6 +276,46 @@ export class Session {
     this.lastSeenAt = this.nowFn();
   }
 
+  /* ------------------------------------------------------------- cloud media */
+
+  /**
+   * Binds one cloud snapshot / moment to a fresh unguessable `mediaId` and returns it. Entries
+   * beyond {@link MAX_CLOUD_MEDIA_REFS} evict the oldest ones (and their cached files). Returns
+   * `""` after {@link destroy}.
+   */
+  registerCloudMedia(ref: Omit<CloudMediaRef, "mediaId">): string {
+    if (this._destroyed) return "";
+    const mediaId = randomBytes(16).toString("hex");
+    this.cloudMedia.set(mediaId, { ...ref, mediaId });
+    while (this.cloudMedia.size > MAX_CLOUD_MEDIA_REFS) {
+      const oldest = this.cloudMedia.keys().next().value;
+      if (oldest === undefined) break;
+      this.cloudMedia.delete(oldest);
+      this.cloudMediaStore?.drop(oldest);
+    }
+    return mediaId;
+  }
+
+  /** Copy of the ref behind `mediaId` (`undefined` when unknown or after {@link destroy}). */
+  getCloudMedia(mediaId: string): CloudMediaRef | undefined {
+    if (this._destroyed) return undefined;
+    const ref = this.cloudMedia.get(mediaId);
+    return ref ? { ...ref } : undefined;
+  }
+
+  get cloudMediaRefCount(): number {
+    return this.cloudMedia.size;
+  }
+
+  /** Lazily created temp-file cache for decrypted cloud media; `undefined` once destroyed. */
+  getCloudMediaStore(): CloudMediaStore | undefined {
+    if (this._destroyed) return undefined;
+    if (!this.cloudMediaStore) {
+      this.cloudMediaStore = new CloudMediaStore({ tmpRoot: this.cloudMediaTmpRoot });
+    }
+    return this.cloudMediaStore;
+  }
+
   isExpired(ttlMs: number = SESSION_TTL_MS): boolean {
     return this.nowFn() - this.lastSeenAt >= ttlMs;
   }
@@ -291,7 +346,7 @@ export class Session {
 
   /**
    * Invalidates the session forever: forgets the whitelist and every control key, clears grants
-   * and aborts every active relay stream.
+   * and cloud media handles, unlinks all cached decrypted media and aborts every active stream.
    */
   destroy(): void {
     this._destroyed = true;
@@ -299,6 +354,9 @@ export class Session {
     this.deviceSecrets.clear();
     this.grants.clear();
     this.latestGrantIds.clear();
+    this.cloudMedia.clear();
+    this.cloudMediaStore?.destroy();
+    this.cloudMediaStore = undefined;
     this.abortAllStreams();
   }
 
@@ -322,17 +380,22 @@ export class SessionStore {
   private readonly nowFn: () => number;
   private readonly ttlMs: number;
   private readonly onChange?: () => void;
+  private readonly cloudMediaTmpRoot: string | undefined;
 
-  constructor(options: { nowFn?: () => number; ttlMs?: number; onChange?: () => void } = {}) {
+  constructor(
+    options: { nowFn?: () => number; ttlMs?: number; onChange?: () => void; cloudMediaTmpRoot?: string } = {},
+  ) {
     this.nowFn = options.nowFn ?? Date.now;
     this.ttlMs = options.ttlMs ?? SESSION_TTL_MS;
     this.onChange = options.onChange;
+    this.cloudMediaTmpRoot = options.cloudMediaTmpRoot;
   }
 
   create(credentials: UpstreamCredentials): Session {
     const session = new Session(credentials, {
       nowFn: this.nowFn,
       onTokenRotate: () => this.onChange?.(),
+      cloudMediaTmpRoot: this.cloudMediaTmpRoot,
     });
     this.sessions.set(session.sid, session);
     this.onChange?.();
@@ -355,6 +418,7 @@ export class SessionStore {
           createdAt: r.createdAt,
           lastSeenAt: r.lastSeenAt,
           onTokenRotate: () => this.onChange?.(),
+          cloudMediaTmpRoot: this.cloudMediaTmpRoot,
         },
         r.sid,
       );

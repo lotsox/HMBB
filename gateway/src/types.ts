@@ -141,5 +141,50 @@ export type SendSmsResult =
   | { ok: true }
   | { ok: false; reason: "sms_send_failed"; message: string };
 
+/* ------------------------------------------------------------ cloud media */
+
+/** Kind of a cloud-stored snapshot / moment. */
+export type CloudMediaKind = "image" | "video";
+
+/**
+ * One entry of the device's cloud event log (`event/event/v2/getBabyEventsByDeviceId`).
+ *
+ * `mediaId` is an opaque, session-scoped handle minted by the gateway. The browser never sees the
+ * underlying OSS `url` or the `secretName` decryption key -- both stay inside {@link Session}.
+ */
+export interface CloudEventItem {
+  id: string;
+  mediaId: string;
+  deviceId: string;
+  eventTime: string;
+  eventType: string;
+  kind: CloudMediaKind;
+  filename: string;
+}
+
+/**
+ * One auto-generated moment (`event/marvellous/v6/getMarvellousInfo`). `thumbMediaId` addresses
+ * the (also opaque) thumbnail of a video moment; it is omitted for image moments.
+ */
+export interface CloudMomentItem {
+  id: string;
+  mediaId: string;
+  thumbMediaId?: string;
+  deviceId: string;
+  eventTime: string;
+  createTime: string;
+  kind: CloudMediaKind;
+  filename: string;
+}
+
+/** Page of cloud items; `hasMore` mirrors the upstream `total` against the requested page. */
+export interface CloudListResult<T> {
+  items: T[];
+  total: number;
+  pageNum: number;
+  pageSize: number;
+  hasMore: boolean;
+}
+
 /** Name of the HttpOnly browser session cookie. */
 export const SID_COOKIE = "sid";

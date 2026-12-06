@@ -17,6 +17,7 @@ import {
   AES_IV,
   AES_KEY,
   SALT,
+  decryptCloudMedia,
   decryptPostBodyForTest,
   encryptDeviceCommand,
   postBody,
@@ -360,6 +361,183 @@ describe("encryptDeviceCommand (EncryptUtils.encrypt @ 0x6e714)", () => {
     const encrypted = encryptDeviceCommand("FORCE_RGB,1", "DEV-TENCENT");
     expect(encrypted.includes("\0")).toBe(false);
     expect(encrypted).toHaveLength(1 + Buffer.from("FORCE_RGB,1").toString("base64").length);
+  });
+});
+
+// =======================================================================================
+// decryptCloudMedia (decryptBaby prefix decryption for OSS snapshots / moment videos)
+// =======================================================================================
+
+/**
+ * Independent re-derivation of the encryptor whose output `decryptBaby` inverts, written from
+ * the layout contract and NOT via the module: `key[2]` marker, then per 4-byte block
+ * `OP[b](OP[a](block))` (every OP is a transposition, so it is its own inverse and the decrypt
+ * order `OP[a](OP[b](cipher))` undoes it), then the verbatim remainder.
+ */
+function referenceEncryptCloudMedia(plain: Buffer, prefixLen: number, key: string): Buffer {
+  const keyBuf = Buffer.from(key, "utf8");
+  const out = Buffer.alloc(plain.length + 1);
+  out[0] = keyBuf[2] as number;
+  for (let k = 0; k < (prefixLen - 1) / 4; k += 1) {
+    const c = keyBuf[k % keyBuf.length] as number;
+    const b = Math.floor(c / 10) % 6;
+    let a = c % 6;
+    if (a === b) a = (a + 1) % 6;
+    const block = plain.subarray(k * 4, k * 4 + 4);
+    const first = (OP_PERMUTATIONS[a] as readonly number[]).map(index => block[index]);
+    const second = (OP_PERMUTATIONS[b] as readonly number[]).map(index => first[index]);
+    out.set(second, 1 + k * 4);
+  }
+  plain.copy(out, prefixLen, prefixLen - 1);
+  return out;
+}
+
+function jpegLike(size: number, seed = 0x41): Buffer {
+  const body = Buffer.alloc(size, seed);
+  body[0] = 0xff;
+  body[1] = 0xd8;
+  body[2] = 0xff;
+  body[3] = 0xe0;
+  body[size - 2] = 0xff;
+  body[size - 1] = 0xd9;
+  return body;
+}
+
+describe("decryptCloudMedia (decryptBaby)", () => {
+  // Hand-computed vector: key "abc" -> marker 'c'; block 0 uses 'a' (a=1, b=3), block 1 uses 'b'
+  // (a=2, b=3). cipher = OP[3](OP[1](10 20 30 40)) || OP[3](OP[2](01 02 03 04)) || verbatim.
+  const KAT_CIPHER = Buffer.from("633010204004030201ffd8ffd9", "hex");
+  const KAT_PLAIN = Buffer.from("1020304001020304ffd8ffd9", "hex");
+
+  it("matches the hand-computed known-answer vector", () => {
+    expect(KAT_CIPHER).toHaveLength(13);
+    expect(decryptCloudMedia(KAT_CIPHER, 9, "abc").equals(KAT_PLAIN)).toBe(true);
+  });
+
+  it("round-trips the independent encryptor for many keys, prefix lengths and payloads", () => {
+    const keys = ["abc", "DEVICE-0", "APd", "<Pd", "Pd<", "secret-name-0123456789", "海马爸比", "x".repeat(40)];
+    const prefixLens = [5, 9, 13, 33, 65, 257];
+    const payloads = [jpegLike(64), jpegLike(1024, 0x7f), Buffer.concat([jpegLike(300), Buffer.from("tail-must-stay-verbatim")])];
+    let combinations = 0;
+    for (const key of keys) {
+      for (const prefixLen of prefixLens) {
+        for (const plain of payloads) {
+          // A prefix can only cover as many bytes as the object has.
+          if (plain.length < prefixLen - 1) continue;
+          combinations += 1;
+          const cipher = referenceEncryptCloudMedia(plain, prefixLen, key);
+          const out = decryptCloudMedia(cipher, prefixLen, key);
+          expect(out.equals(plain)).toBe(true);
+        }
+      }
+    }
+    expect(combinations).toBeGreaterThan(0);
+  });
+
+  it("exercises every OP table entry and the a === b adjustment across all ASCII key bytes", () => {
+    const aIndices = new Set<number>();
+    const bIndices = new Set<number>();
+    let adjusted = 0;
+    // Bytes 0..127 survive `latin1 -> utf8` round-trips, so `key[2] === c` holds exactly.
+    for (let c = 0; c < 128; c += 1) {
+      let a = c % 6;
+      const b = Math.floor(c / 10) % 6;
+      if (a === b) {
+        a = (a + 1) % 6;
+        adjusted += 1;
+      }
+      aIndices.add(a);
+      bIndices.add(b);
+      const key = Buffer.from([0x30, 0x31, c, 0x32]).toString("latin1"); // key[2] === c
+      expect(Buffer.from(key, "utf8")[2]).toBe(c);
+      const plain = jpegLike(64, c || 1);
+      const cipher = referenceEncryptCloudMedia(plain, 65, key);
+      expect(decryptCloudMedia(cipher, 65, key).equals(plain)).toBe(true);
+    }
+    expect([...aIndices].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+    expect([...bIndices].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(adjusted).toBeGreaterThan(0);
+  });
+
+  it("round-trips keys whose third byte is a multi-byte UTF-8 sequence", () => {
+    for (const key of ["abé", "aé", "a😀", "中", "ab中", "海马爸比"]) {
+      const plain = jpegLike(300, 0x5a);
+      const cipher = referenceEncryptCloudMedia(plain, 33, key);
+      expect(decryptCloudMedia(cipher, 33, key).equals(plain)).toBe(true);
+      // The marker is the raw UTF-8 byte at index 2, not a character.
+      expect(cipher[0]).toBe(Buffer.from(key, "utf8")[2]);
+    }
+  });
+
+  it("strips exactly the marker byte, unscrambles only the prefix and copies the remainder verbatim", () => {
+    const plain = jpegLike(200);
+    const prefixLen = 33;
+    const cipher = referenceEncryptCloudMedia(plain, prefixLen, "DEVICE-0");
+    const out = decryptCloudMedia(cipher, prefixLen, "DEVICE-0");
+    expect(out).toHaveLength(cipher.length - 1);
+    expect(out.subarray(prefixLen - 1).equals(plain.subarray(prefixLen - 1))).toBe(true);
+    // The prefix really was scrambled: the cipher's prefix differs from the plaintext's.
+    expect(cipher.subarray(1, prefixLen).equals(plain.subarray(0, prefixLen - 1))).toBe(false);
+    expect(out.subarray(0, prefixLen - 1).equals(plain.subarray(0, prefixLen - 1))).toBe(true);
+  });
+
+  it("does not mutate the input buffer", () => {
+    const cipher = referenceEncryptCloudMedia(jpegLike(64), 9, "abc");
+    const copy = Buffer.from(cipher);
+    decryptCloudMedia(cipher, 9, "abc");
+    expect(cipher.equals(copy)).toBe(true);
+  });
+
+  it("returns the very same buffer (plaintext passthrough) when prefixLen <= 0 or the key is empty", () => {
+    const plain = jpegLike(64);
+    expect(decryptCloudMedia(plain, 0, "abc")).toBe(plain);
+    expect(decryptCloudMedia(plain, -7, "abc")).toBe(plain);
+    expect(decryptCloudMedia(plain, 65, "")).toBe(plain);
+  });
+
+  it("returns the very same buffer when the key is shorter than 3 bytes", () => {
+    const plain = jpegLike(64);
+    expect(decryptCloudMedia(plain, 65, "a")).toBe(plain);
+    expect(decryptCloudMedia(plain, 65, "ab")).toBe(plain);
+  });
+
+  it("returns the very same buffer for an empty input", () => {
+    const empty = Buffer.alloc(0);
+    expect(decryptCloudMedia(empty, 65, "abc")).toBe(empty);
+  });
+
+  it("returns the very same buffer (unencrypted plaintext) when byte 0 is not key[2]", () => {
+    const plain = jpegLike(64); // starts with ff d8 ff
+    expect(decryptCloudMedia(plain, 65, "DEV")).toBe(plain);
+    // Even when the marker matches, a non-1+4N prefixLen is rejected rather than mis-decoded.
+    expect(() => decryptCloudMedia(Buffer.concat([Buffer.from([0x56]), plain]), 60, "DEV")).toThrow(
+      "invalid encrypted media header",
+    );
+  });
+
+  it("throws 'invalid encrypted media header' for a malformed header", () => {
+    const key = "DEV"; // marker 'V' (0x56)
+    const marker = Buffer.from([0x56]);
+    // prefixLen < 5
+    expect(() => decryptCloudMedia(Buffer.concat([marker, Buffer.alloc(8)]), 1, key)).toThrow("invalid encrypted media header");
+    expect(() => decryptCloudMedia(Buffer.concat([marker, Buffer.alloc(8)]), 4, key)).toThrow("invalid encrypted media header");
+    // (prefixLen - 1) % 4 !== 0
+    for (const bad of [6, 7, 8, 10, 11, 12, 100]) {
+      expect(() => decryptCloudMedia(Buffer.concat([marker, Buffer.alloc(256)]), bad, key)).toThrow(
+        "invalid encrypted media header",
+      );
+    }
+    // buffer shorter than the declared prefix
+    expect(() => decryptCloudMedia(Buffer.concat([marker, Buffer.alloc(8)]), 13, key)).toThrow(
+      "invalid encrypted media header",
+    );
+    expect(() => decryptCloudMedia(marker, 5, key)).toThrow("invalid encrypted media header");
+  });
+
+  it("accepts a buffer exactly as long as the prefix (no verbatim remainder)", () => {
+    const plain = jpegLike(8);
+    const cipher = referenceEncryptCloudMedia(plain, 9, "abc");
+    expect(decryptCloudMedia(cipher, 9, "abc").equals(plain)).toBe(true);
   });
 });
 

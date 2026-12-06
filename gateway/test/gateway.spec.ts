@@ -4,13 +4,25 @@
  * Everything is synthetic: a fake `fetch` serves both the official Simshine API and the local
  * XP2P relay, so no credentials, network access or Android bridge are required.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { buildXp2pCmdPayload, type CameraCommand } from "../src/commands.js";
+import {
+  CloudMediaStore,
+  DEFAULT_CLOUD_PREFIX_LEN,
+  MAX_CLOUD_MEDIA_BYTES,
+  buildCloudMediaFilename,
+  detectCloudMediaMime,
+  isPrivateAddress,
+  parseRangeHeader,
+  validateCloudMediaUrl,
+  withExtension,
+  type CloudMediaRef,
+} from "../src/cloudMedia.js";
 import { decryptPostBodyForTest } from "../src/crypto.js";
 import { buildApp, type BuildAppDeps } from "../src/server.js";
 import { Session } from "../src/session.js";
@@ -24,6 +36,11 @@ const PASSWORD = "s3cret-pass";
 const USER_ID = 90123;
 const INITIAL_TOKEN = "token-initial";
 
+/** OSS bucket the fake upstream hands out; must satisfy the gateway's allowlist. */
+const OSS_ORIGIN = "https://hmbb.oss-cn-shanghai.aliyuncs.com";
+/** `secretName` of the fake cloud objects; its 3rd byte ('C') is the encryption marker. */
+const MEDIA_SECRET = "SECRET-MEDIA-KEY";
+
 interface RecordedCall {
   url: URL;
   method: string;
@@ -35,6 +52,9 @@ interface FakeWorld {
   calls: RecordedCall[];
   login: { status: number; body: unknown; tokenHeader: string | null };
   devices: { status: number; body: unknown; tokenHeader: string | null };
+  cloudEvents: { status: number; body: unknown; tokenHeader: string | null };
+  cloudMoments: { status: number; body: unknown; tokenHeader: string | null };
+  mediaHandler: (call: RecordedCall, init: RequestInit) => Promise<Response> | Response;
   p2pTicket: string | undefined;
   p2pStatus: number;
   statusOnline: boolean;
@@ -88,6 +108,129 @@ function rawDevices(): Record<string, unknown>[] {
   ];
 }
 
+/** `event/event/v2/getBabyEventsByDeviceId` answer: two images, one video, one entry without media. */
+function rawCloudEvents(): Record<string, unknown> {
+  return {
+    is_success: 1,
+    data: {
+      total: 3,
+      pageNum: 1,
+      pageSize: 20,
+      data: [
+        {
+          id: 1001,
+          eventTime: "2026-01-02 03:04:05",
+          eventType: "cry",
+          mediaUrl: `${OSS_ORIGIN}/snap/1001.jpg`,
+          secretName: MEDIA_SECRET,
+          mediaType: 1,
+        },
+        {
+          id: 1002,
+          eventTime: 1767324000,
+          eventType: "smile",
+          mediaUrl: `${OSS_ORIGIN}/snap/1002.png`,
+          secretName: MEDIA_SECRET,
+          mediaType: "1",
+        },
+        {
+          id: 1003,
+          eventTime: "2026-01-02 03:06:00",
+          eventType: "roll",
+          mediaUrl: `${OSS_ORIGIN}/clip/1003.mp4`,
+          secretName: MEDIA_SECRET,
+          mediaType: 2,
+        },
+        { id: 1004, eventTime: "2026-01-02 03:07:00", eventType: "no-media" },
+      ],
+    },
+  };
+}
+
+/**
+ * `event/marvellous/v6/getMarvellousInfo` answer. The nested `marvellousList` shape is used;
+ * the second entry's thumbnail equals its media (so no `thumbMediaId` is minted).
+ */
+function rawCloudMoments(): Record<string, unknown> {
+  return {
+    is_success: 1,
+    data: {
+      total: 2,
+      data: {
+        marvellousList: [
+          {
+            id: 2001,
+            eventTime: "2026-01-02 04:00:00",
+            createTime: "2026-01-02 04:05:00",
+            mediaUrl: `${OSS_ORIGIN}/moments/2001.mp4`,
+            thumbUrl: `${OSS_ORIGIN}/moments/2001-thumb.jpg`,
+            secretName: MEDIA_SECRET,
+            mediaType: 2,
+          },
+          {
+            id: 2002,
+            eventTime: "2026-01-02 05:00:00",
+            createTime: "2026-01-02 05:03:00",
+            mediaUrl: `${OSS_ORIGIN}/moments/2002.jpg`,
+            thumbUrl: `${OSS_ORIGIN}/moments/2002.jpg`,
+            secretName: MEDIA_SECRET,
+          },
+        ],
+      },
+    },
+  };
+}
+
+/* ------------------------------------------------------- cloud media fixtures */
+
+const OP_PERMUTATIONS: ReadonlyArray<readonly number[]> = [
+  [1, 0, 2, 3],
+  [2, 1, 0, 3],
+  [3, 1, 2, 0],
+  [0, 2, 1, 3],
+  [0, 3, 2, 1],
+  [0, 1, 3, 2],
+];
+
+/** Independent encryptor (inverse of `decryptCloudMedia`) used to build OSS fixtures. */
+function encryptCloudObject(plain: Buffer, key = MEDIA_SECRET, prefixLen = DEFAULT_CLOUD_PREFIX_LEN): Buffer {
+  const keyBuf = Buffer.from(key, "utf8");
+  const out = Buffer.alloc(plain.length + 1);
+  out[0] = keyBuf[2] as number;
+  for (let k = 0; k < (prefixLen - 1) / 4; k += 1) {
+    const c = keyBuf[k % keyBuf.length] as number;
+    const b = Math.floor(c / 10) % 6;
+    let a = c % 6;
+    if (a === b) a = (a + 1) % 6;
+    const block = plain.subarray(k * 4, k * 4 + 4);
+    const first = (OP_PERMUTATIONS[a] as readonly number[]).map(index => block[index]);
+    const second = (OP_PERMUTATIONS[b] as readonly number[]).map(index => first[index]);
+    out.set(second, 1 + k * 4);
+  }
+  plain.copy(out, prefixLen, prefixLen - 1);
+  return out;
+}
+
+const CLOUD_OBJECT_SIZE = 256;
+
+/** Deterministic decrypted object for an OSS path: JPEG, or MP4 for `.mp4` paths. */
+function plainCloudObject(pathname: string): Buffer {
+  const body = Buffer.alloc(CLOUD_OBJECT_SIZE, 0x41);
+  body.write(pathname.slice(-16), 64, "latin1");
+  if (pathname.endsWith(".mp4")) {
+    body.writeUInt32BE(0x20, 0);
+    body.write("ftyp", 4, "ascii");
+  } else {
+    body.set([0xff, 0xd8, 0xff, 0xe0], 0);
+    body.set([0xff, 0xd9], CLOUD_OBJECT_SIZE - 2);
+  }
+  return body;
+}
+
+function encryptedCloudObject(pathname: string): Buffer {
+  return encryptCloudObject(plainCloudObject(pathname));
+}
+
 function headersToObject(headers: unknown): Record<string, string> {
   if (!headers) return {};
   if (headers instanceof Headers) {
@@ -110,7 +253,7 @@ function jsonResponse(value: unknown, status = 200, headers: Record<string, stri
   });
 }
 
-function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
+function createWorld(): { world: FakeWorld; fetchFn: typeof fetch; mediaFetchFn: typeof fetch } {
   const world: FakeWorld = {
     calls: [],
     login: {
@@ -123,6 +266,14 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
       body: { is_success: 1, data: rawDevices() },
       tokenHeader: null,
     },
+    cloudEvents: { status: 200, body: rawCloudEvents(), tokenHeader: null },
+    cloudMoments: { status: 200, body: rawCloudMoments(), tokenHeader: null },
+    // OSS: serves the encrypted object for whatever path was requested.
+    mediaHandler: call =>
+      new Response(new Uint8Array(encryptedCloudObject(call.url.pathname)), {
+        status: 200,
+        headers: { "content-type": call.url.pathname.endsWith(".mp4") ? "video/mp4" : "image/jpeg" },
+      }),
     p2pTicket: "XP2P-TICKET-abc123",
     p2pStatus: 200,
     statusOnline: true,
@@ -195,6 +346,18 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
             { is_success: 1, data: { online: world.statusOnline } },
             world.statusStatus,
           );
+        case "/event/event/v2/getBabyEventsByDeviceId": {
+          const headers: Record<string, string> = world.cloudEvents.tokenHeader
+            ? { token: world.cloudEvents.tokenHeader }
+            : {};
+          return jsonResponse(world.cloudEvents.body, world.cloudEvents.status, headers);
+        }
+        case "/event/marvellous/v6/getMarvellousInfo": {
+          const headers: Record<string, string> = world.cloudMoments.tokenHeader
+            ? { token: world.cloudMoments.tokenHeader }
+            : {};
+          return jsonResponse(world.cloudMoments.body, world.cloudMoments.status, headers);
+        }
         default:
           return jsonResponse({ is_success: 0, msg: "unknown path" }, 404);
       }
@@ -213,7 +376,21 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
     return jsonResponse({ error: "unexpected fetch" }, 500);
   };
 
-  return { world, fetchFn: fetchFn as typeof fetch };
+  // Cloud media fetcher (injected as `mediaFetchFn`): records the call like every other fetch
+  // and lets each test script OSS responses through `world.mediaHandler`.
+  const mediaFetchFn = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const call: RecordedCall = {
+      url,
+      method: (init.method ?? "GET").toUpperCase(),
+      headers: headersToObject(init.headers),
+      body: typeof init.body === "string" ? init.body : "",
+    };
+    world.calls.push(call);
+    return world.mediaHandler(call, init);
+  };
+
+  return { world, fetchFn: fetchFn as typeof fetch, mediaFetchFn: mediaFetchFn as typeof fetch };
 }
 
 /* ------------------------------------------------------------------ */
@@ -221,11 +398,16 @@ function createWorld(): { world: FakeWorld; fetchFn: typeof fetch } {
 /* ------------------------------------------------------------------ */
 
 const apps: FastifyInstance[] = [];
+const cloudTmpRoots: string[] = [];
 
 afterEach(async () => {
   while (apps.length > 0) {
     const app = apps.pop();
     if (app) await app.close();
+  }
+  while (cloudTmpRoots.length > 0) {
+    const root = cloudTmpRoots.pop();
+    if (root) rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -233,19 +415,25 @@ interface Harness {
   app: FastifyInstance;
   world: FakeWorld;
   clock: { value: number };
+  /** Parent of every per-session decrypted cloud-media temp dir of this app. */
+  cloudTmpRoot: string;
 }
 
-async function setup(deps: Omit<BuildAppDeps, "fetchFn"> = {}): Promise<Harness> {
-  const { world, fetchFn } = createWorld();
+async function setup(deps: Omit<BuildAppDeps, "fetchFn" | "mediaFetchFn" | "cloudMediaTmpRoot"> = {}): Promise<Harness> {
+  const { world, fetchFn, mediaFetchFn } = createWorld();
   const clock = { value: 1_700_000_000_000 };
+  const cloudTmpRoot = mkdtempSync(path.join(os.tmpdir(), "hmbb-cloud-test-"));
+  cloudTmpRoots.push(cloudTmpRoot);
   const app = await buildApp({
     fetchFn,
+    mediaFetchFn,
+    cloudMediaTmpRoot: cloudTmpRoot,
     relayOrigin: "http://127.0.0.1:8788",
     nowFn: () => clock.value,
     ...deps,
   });
   apps.push(app);
-  return { app, world, clock };
+  return { app, world, clock, cloudTmpRoot };
 }
 
 function sidFrom(response: { headers: Record<string, unknown> }): string {

@@ -34,6 +34,13 @@ export const DEFAULT_HOST = "127.0.0.1";
 export interface BuildAppDeps {
   /** Injected for tests; defaults to the global `fetch`. */
   fetchFn?: typeof fetch;
+  /**
+   * Injected for tests; defaults to the SSRF-guarded `https.request` fetcher for cloud
+   * snapshots / moments (OSS). Separate from `fetchFn` so the guard cannot be bypassed.
+   */
+  mediaFetchFn?: typeof fetch;
+  /** Parent directory for per-session decrypted cloud-media temp dirs (tests). */
+  cloudMediaTmpRoot?: string;
   /** Loopback XP2P relay origin, default `http://127.0.0.1:19001`. */
   relayOrigin?: string;
   /** Official Simshine API origin, default {@link UPSTREAM_ORIGIN}. */
@@ -90,7 +97,11 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
     flushTimer.unref?.();
   };
 
-  const sessions = new SessionStore({ nowFn, onChange: scheduleFlush });
+  const sessions = new SessionStore({
+    nowFn,
+    onChange: scheduleFlush,
+    cloudMediaTmpRoot: deps.cloudMediaTmpRoot,
+  });
   if (stateDir) {
     sessions.restore(loadPersistedSessions(stateDir));
   }
@@ -111,6 +122,7 @@ export async function buildApp(deps: BuildAppDeps = {}): Promise<FastifyInstance
     upstream,
     relayOrigin,
     fetchFn,
+    mediaFetchFn: deps.mediaFetchFn,
     nowFn,
     webdavEnv: deps.webdavEnv,
     sambaEnv: deps.sambaEnv,

@@ -11,6 +11,8 @@ import { postBody, serializeParams } from "./crypto.js";
 import type { Session } from "./session.js";
 import type {
   CaptchaValidatePayload,
+  CloudListResult,
+  CloudMediaKind,
   DeviceItem,
   LoginResult,
   OnlineStatus,
@@ -28,14 +30,50 @@ const SMS_TYPE_NEW_PHONE = "5";
 const DEVICE_LIST_PATH = "bind/bind/getDeviceByUserId";
 const P2P_INFO_PATH = "bind/bind/getScP2pInfo";
 const DEVICE_STATUS_PATH = "bind/bind/getTencentDeviceStatus";
+const BABY_EVENTS_PATH = "event/event/v2/getBabyEventsByDeviceId";
+const MARVELLOUS_INFO_PATH = "event/marvellous/v6/getMarvellousInfo";
 
 /** Device types that belong to the Tencent baby2/3/4 family (`ta/c.java:g()`). */
 const TENCENT_DEVICE_TYPES = new Set(["9", "30", "31", "33", "34", "37", "38"]);
 
 const APP_MODEL = "Android,WebGateway/1.0,14,3.4.2(193)";
+/** Header values of the app's GET interceptor (same semantics as the `lang`/`phoneType` fields). */
+const PHONE_TYPE = "0";
+const LANGUAGE = "cn";
+/** Default cloud page size when the browser omits one. */
+const DEFAULT_CLOUD_PAGE_SIZE = 20;
 
 type FetchFn = typeof fetch;
 type JsonObject = Record<string, unknown>;
+
+/** One parsed upstream answer shared by the POST ({@link UpstreamClient.call}) and GET paths. */
+export interface UpstreamResponse {
+  response: Response;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Normalized cloud snapshot before the gateway mints an opaque `mediaId` for it. Server-side
+ * only: `mediaUrl` (OSS) and `secretName` (prefix key) must never reach the browser.
+ */
+export interface RawCloudMedia {
+  id: string;
+  eventTime: string;
+  mediaUrl: string;
+  secretName: string;
+  kind: CloudMediaKind;
+}
+
+/** One `getBabyEventsByDeviceId` entry. */
+export interface RawCloudEvent extends RawCloudMedia {
+  eventType: string;
+}
+
+/** One `getMarvellousInfo` entry; `thumbUrl` is the (usually encrypted) cover image. */
+export interface RawCloudMoment extends RawCloudMedia {
+  createTime: string;
+  thumbUrl: string;
+}
 
 /** Thrown when an upstream call fails unexpectedly. Routes translate it into a 502. */
 export class UpstreamError extends Error {
@@ -322,6 +360,95 @@ function readXp2pInfo(body: JsonObject): string | undefined {
   return undefined;
 }
 
+/* ---------------------------------------------------------- cloud records */
+
+function toInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) return Number(value.trim());
+  return undefined;
+}
+
+/**
+ * Normalizes an upstream timestamp into a string: epoch seconds (10 digits) or milliseconds
+ * (13 digits) become ISO-8601; anything else is passed through trimmed.
+ */
+function normalizeCloudTime(value: unknown): string {
+  const text = asString(value).trim();
+  if (/^\d{10}$/.test(text)) return new Date(Number(text) * 1_000).toISOString();
+  if (/^\d{13}$/.test(text)) return new Date(Number(text)).toISOString();
+  return text;
+}
+
+/** Image vs video from the item's explicit type field, then from the OSS object extension. */
+function cloudMediaKind(raw: JsonObject, mediaUrl: string): CloudMediaKind {
+  for (const key of ["mediaType", "media_type", "fileType", "file_type", "resourceType", "contentType"]) {
+    const value = asString(raw[key]).trim().toLowerCase();
+    if (!value) continue;
+    if (value.includes("video") || value.includes("mp4") || value === "2") return "video";
+    if (value.includes("image") || value.includes("pic") || value.includes("jpg") || value === "1") {
+      return "image";
+    }
+  }
+  try {
+    const ext = new URL(mediaUrl).pathname.toLowerCase().split(".").pop() ?? "";
+    if (["mp4", "m4v", "mov", "webm"].includes(ext)) return "video";
+  } catch {
+    // Not a parseable URL: fall through to the default.
+  }
+  return "image";
+}
+
+/** Whitelisted server-side view of one raw event/moment entry; `null` when it has no media. */
+function toRawCloudMedia(raw: JsonObject): RawCloudMedia | null {
+  const id = pickString(raw, "id", "eventId", "event_id", "momentId", "moment_id", "marvellousId");
+  const mediaUrl = pickString(
+    raw,
+    "mediaUrl",
+    "media_url",
+    "videoUrl",
+    "video_url",
+    "imageUrl",
+    "image_url",
+    "imgUrl",
+    "picUrl",
+    "ossUrl",
+    "url",
+  );
+  // Without a media object there is nothing the gateway could serve later.
+  if (id.length === 0 || mediaUrl.length === 0) return null;
+  return {
+    id,
+    eventTime: normalizeCloudTime(
+      raw.eventTime ?? raw.event_time ?? raw.eventAt ?? raw.createTime ?? raw.create_time ?? raw.time,
+    ),
+    mediaUrl,
+    secretName: pickString(raw, "secretName", "secret_name", "secretKey", "secret_key", "encryptKey"),
+    kind: cloudMediaKind(raw, mediaUrl),
+  };
+}
+
+function toPageResult<T>(items: T[], total: number, pageNum: number, pageSize: number): CloudListResult<T> {
+  return {
+    items,
+    total,
+    pageNum,
+    pageSize,
+    hasMore: pageNum * pageSize < total,
+  };
+}
+
+/** Picks the first array field among `keys`; empty array when none is an array. */
+function firstArray(obj: JsonObject | null, keys: string[]): unknown[] {
+  if (!obj) return [];
+  for (const key of keys) {
+    const value = obj[key];
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+const MOMENT_LIST_KEYS = ["marvellousList", "marvellous_list", "list", "records", "rows", "items"];
+
 export class UpstreamClient {
   private readonly fetchFn: FetchFn;
   private readonly nowFn: () => number;
@@ -338,47 +465,19 @@ export class UpstreamClient {
   }
 
   /**
-   * Sends one encrypted form request. The `data` field is exactly what OkHttp's `FormBody`
-   * would produce: `data=${encodeURIComponent(postBody(...))}`.
+   * Performs the request, retrying once on a network error when asked (the app's OkHttp retry).
+   * Both the POST and GET paths go through here so timeouts/connection resets behave alike.
    */
-  private async call(
-    path: string,
-    params: Record<string, string>,
-    mode: 1 | 2,
-    session?: Session,
-    retryOnNetworkError = false,
-  ): Promise<{ response: Response; body: JsonObject }> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/x-www-form-urlencoded",
-      Accept: "application/json",
-      // Matches `com/simshine/baselib/net/d.java:70-80` — sent unconditionally on every request
-      // (including pre-login endpoints like `user/sms/sendVerify`, which require `lang`/`appType`).
-      token: session ? session.token : "",
-      secret: session ? session.userId : "",
-      lang: "cn",
-      appType: "1",
-      ua: "0",
-      version: "3.4.2",
-    };
-
-    const data = postBody(serializeParams(params), mode, Math.floor(this.nowFn() / 1_000));
-    const body = new URLSearchParams({ data }).toString();
-    // Capture the version BEFORE the request goes out: a response may only rotate the token if
-    // no newer response already did so while this one was in flight.
-    const sentTokenVersion = session ? session.tokenVersion : 0;
-
-    let response: Response;
+  private async fetchWithRetry(
+    url: URL,
+    init: RequestInit,
+    retryOnNetworkError: boolean,
+  ): Promise<Response> {
     const maxAttempts = retryOnNetworkError ? 2 : 1;
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        response = await this.fetchFn(new URL(path, this.baseUrl), {
-          method: "POST",
-          headers,
-          body,
-        });
-        lastError = undefined;
-        break;
+        return await this.fetchFn(url, init);
       } catch (error) {
         lastError = error;
         if (attempt < maxAttempts) {
@@ -386,11 +485,22 @@ export class UpstreamClient {
         }
       }
     }
-    if (lastError !== undefined) {
-      throw new UpstreamError(`官方服务不可达：${formatFetchError(lastError)}`);
-    }
-    response = response!;
+    throw new UpstreamError(`官方服务不可达：${formatFetchError(lastError)}`);
+  }
 
+  /**
+   * Shared tail of {@link call} and {@link callGet}: parses the JSON body, honours a `500713`
+   * expiry before anything else and then applies the version-guarded token rotation.
+   *
+   * `sentTokenVersion` is the session's {@link Session.tokenVersion} observed *before* the
+   * request went out (never re-read here: a response that started against an older version is
+   * stale and must not overwrite a token rotated by a newer in-flight response).
+   */
+  private async parseResponse(
+    response: Response,
+    session: Session | undefined,
+    sentTokenVersion: number,
+  ): Promise<UpstreamResponse> {
     const text = await response.text();
     let parsed: unknown = null;
     if (text.length > 0) {
@@ -413,6 +523,71 @@ export class UpstreamClient {
     session?.updateToken(response.headers.get("token"), sentTokenVersion);
 
     return { response, body: parsedBody };
+  }
+
+  /**
+   * Sends one encrypted form request. The `data` field is exactly what OkHttp's `FormBody`
+   * would produce: `data=${encodeURIComponent(postBody(...))}`.
+   */
+  private async call(
+    path: string,
+    params: Record<string, string>,
+    mode: 1 | 2,
+    session?: Session,
+    retryOnNetworkError = false,
+  ): Promise<UpstreamResponse> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+      // Matches `com/simshine/baselib/net/d.java:70-80` — sent unconditionally on every request
+      // (including pre-login endpoints like `user/sms/sendVerify`, which require `lang`/`appType`).
+      token: session ? session.token : "",
+      secret: session ? session.userId : "",
+      lang: "cn",
+      appType: "1",
+      ua: "0",
+      version: "3.4.2",
+    };
+
+    const data = postBody(serializeParams(params), mode, Math.floor(this.nowFn() / 1_000));
+    const body = new URLSearchParams({ data }).toString();
+    // Capture the version BEFORE the request goes out: a response may only rotate the token if
+    // no newer response already did so while this one was in flight.
+    const sentTokenVersion = session ? session.tokenVersion : 0;
+
+    const response = await this.fetchWithRetry(new URL(path, this.baseUrl), {
+      method: "POST",
+      headers,
+      body,
+    }, retryOnNetworkError);
+    return this.parseResponse(response, session, sentTokenVersion);
+  }
+
+  /**
+   * Sends one authenticated GET (the app's header interceptor for `@GET` endpoints): the six
+   * common headers, no form body, `query` as the URL query string. The response goes through the
+   * exact same `500713` check and version-guarded token rotation as {@link call}.
+   */
+  async callGet(
+    path: string,
+    query: Record<string, string>,
+    session: Session,
+    retryOnNetworkError = true,
+  ): Promise<UpstreamResponse> {
+    const headers: Record<string, string> = {
+      uniqueDevice: session.uniqueDevice,
+      phoneType: PHONE_TYPE,
+      appModel: APP_MODEL,
+      token: session.token,
+      uid: session.userId,
+      language: LANGUAGE,
+    };
+    const url = new URL(path, this.baseUrl);
+    url.search = new URLSearchParams(query).toString();
+    const sentTokenVersion = session.tokenVersion;
+
+    const response = await this.fetchWithRetry(url, { method: "GET", headers }, retryOnNetworkError);
+    return this.parseResponse(response, session, sentTokenVersion);
   }
 
   /** `user/api/auth/v1/v2/login` (mode 1). Optional `code` supplies the 6-digit SMS code. */
@@ -661,5 +836,121 @@ export class UpstreamClient {
   /** Boolean compatibility adapter over {@link getTencentDeviceOnlineStatus}. */
   async getTencentDeviceStatus(session: Session, device: DeviceItem): Promise<boolean> {
     return (await this.getTencentDeviceOnlineStatus(session, device)) === "online";
+  }
+
+  /* -------------------------------------------------------------- cloud */
+
+  /** `HTTP 200` + `is_success` flag, else {@link UpstreamError} with the upstream message. */
+  private assertCloudOk(response: Response, body: JsonObject, what: string): void {
+    if (response.status !== 200) {
+      throw new UpstreamError(`${what}（HTTP ${response.status}）`);
+    }
+    if (!isSuccessFlag(body.is_success)) {
+      throw new UpstreamError(pickString(body, "msg", "message") || what);
+    }
+  }
+
+  /**
+   * `event/event/v2/getBabyEventsByDeviceId` (POST, mode 2): the device's cloud event log for
+   * one day (`findDate`, `YYYY-MM-DD`; empty = latest). Entries without media are skipped.
+   */
+  async getBabyEventsByDeviceId(
+    session: Session,
+    device: DeviceItem,
+    opts: { findDate?: string; pageNum?: number; pageSize?: number } = {},
+  ): Promise<CloudListResult<RawCloudEvent>> {
+    const pageNum = opts.pageNum ?? 1;
+    const pageSize = opts.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE;
+    const { response, body } = await this.call(
+      BABY_EVENTS_PATH,
+      {
+        deviceId: device.deviceId,
+        findDate: opts.findDate ?? "",
+        deviceType: device.deviceType || "30",
+        pageNum: String(pageNum),
+        pageSize: String(pageSize),
+      },
+      2,
+      session,
+      true,
+    );
+    this.assertCloudOk(response, body, "获取云端事件失败");
+
+    // `body.data = { data: [...EventBean], total, pageNum, ... }`.
+    const data = asObject(body.data);
+    const entries = Array.isArray(data?.data) ? (data.data as unknown[]) : [];
+    const items: RawCloudEvent[] = [];
+    for (const entry of entries) {
+      const raw = asObject(entry);
+      if (!raw) continue;
+      const media = toRawCloudMedia(raw);
+      if (!media) continue;
+      items.push({ ...media, eventType: pickString(raw, "eventType", "event_type", "type") });
+    }
+    return toPageResult(
+      items,
+      toInt(data?.total) ?? items.length,
+      pageNum,
+      pageSize,
+    );
+  }
+
+  /**
+   * `event/marvellous/v6/getMarvellousInfo` (GET with the six signed auth headers): the
+   * auto-generated moments ("精彩瞬间"). The backend has served `body.data.data` as a nested
+   * `{ marvellousList | list: [...] }` object and as a flat array; both are accepted.
+   */
+  async getMarvellousInfo(
+    session: Session,
+    device: DeviceItem,
+    opts: { pageNum?: number; pageSize?: number; dataType?: number } = {},
+  ): Promise<CloudListResult<RawCloudMoment>> {
+    const pageNum = opts.pageNum ?? 1;
+    const pageSize = opts.pageSize ?? DEFAULT_CLOUD_PAGE_SIZE;
+    const { response, body } = await this.callGet(
+      MARVELLOUS_INFO_PATH,
+      {
+        dataType: String(opts.dataType ?? 0),
+        deviceId: device.deviceId,
+        likeType: "0",
+        pageNum: String(pageNum),
+        pageSize: String(pageSize),
+        sourceType: "0",
+        userId: session.userId,
+      },
+      session,
+    );
+    this.assertCloudOk(response, body, "获取精彩瞬间失败");
+
+    const data = asObject(body.data);
+    let entries: unknown[] = [];
+    if (Array.isArray(body.data)) {
+      entries = body.data;
+    } else if (data) {
+      const inner = data.data;
+      if (Array.isArray(inner)) {
+        entries = inner;
+      } else if (asObject(inner)) {
+        entries = firstArray(asObject(inner), MOMENT_LIST_KEYS);
+      } else {
+        entries = firstArray(data, MOMENT_LIST_KEYS);
+      }
+    }
+    const total =
+      toInt(data?.total) ?? toInt(asObject(data?.data)?.total) ?? entries.length;
+
+    const items: RawCloudMoment[] = [];
+    for (const entry of entries) {
+      const raw = asObject(entry);
+      if (!raw) continue;
+      const media = toRawCloudMedia(raw);
+      if (!media) continue;
+      items.push({
+        ...media,
+        createTime: normalizeCloudTime(raw.createTime ?? raw.create_time ?? raw.eventTime),
+        thumbUrl: pickString(raw, "thumbUrl", "thumb_url", "coverUrl", "cover_url", "imgUrl", "picUrl"),
+      });
+    }
+    return toPageResult(items, total, pageNum, pageSize);
   }
 }
