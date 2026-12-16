@@ -26,3 +26,6 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+
+# 本地临时输出
+/result.txt
